@@ -359,7 +359,7 @@ MenuItem {
                 Qt.callLater(notifySizeChanged);
             }
             if (output.bitrate) root.outBitrate = output.bitrate;
-            if (output.hasOwnProperty("use_gpu")) root.outGpu   = output.use_gpu;
+            if (output.hasOwnProperty("use_gpu")) gpu.restoreChecked(output.use_gpu);
             if (output.hasOwnProperty("audio"))   root.outAudio = output.audio;
 
             if (output.hasOwnProperty("lut_url") || obj.videofile) root.lutUrl = output.lut_url || "";
@@ -401,13 +401,7 @@ MenuItem {
                 gpu.enabled2 = false;
             }
             const gpuChecked = +settings.value("exportGpu-" + currentIndex, -1);
-            if (gpuChecked == -1) {
-                gpu.preventSave = true;
-                gpu.checked = gpu.enabled2;
-                gpu.preventSave = false;
-            } else {
-                gpu.checked = gpuChecked == 1;
-            }
+            gpu.restoreChecked(gpuChecked == -1 ? gpu.enabled2 : gpuChecked == 1);
 
             encoderOptions.preventSave = true;
             encoderOptions.text = settings.value("encoderOptions-" + currentIndex, "");
@@ -619,15 +613,11 @@ MenuItem {
         }
     }
 
-    CheckBox {
+    GpuEncodingCheckBox {
         id: gpu;
         text: qsTr("Use GPU encoding");
-        checked: true;
-        onCheckedChanged: {
-            if (!preventSave)
-                settings.setValue("exportGpu-" + codec.currentIndex, checked? 1 : 0);
-        }
-        property bool preventSave: false;
+        settingsStore: settings;
+        preferenceKey: "exportGpu-" + codec.currentIndex;
         property bool enabled2: true;
         enabled: enabled2;
         tooltip: enabled2? qsTr("GPU encoders typically generate output of lower quality than software encoders, but are significantly faster.") + "\n" +
@@ -635,6 +625,12 @@ MenuItem {
                            qsTr("Uncheck this option for maximum possible quality.")
                          :
                            qsTr("GPU acceleration is not available for the pixel format of this video.");
+    }
+    BasicText {
+        visible: gpu.enabled2 && !gpu.checked;
+        width: parent.width;
+        wrapMode: Text.WordWrap;
+        text: qsTr("Software encoding selected. Exports can take much longer. Enable GPU encoding for faster exports.");
     }
     CheckBox {
         id: audio;
