@@ -82,7 +82,7 @@ impl AudioTranscoder {
                         frame.set_pts(Some(new_ts.rescale((1, 1000000), self.decoder.time_base())));
 
                         self.resampler.new_frame(&mut frame)?;
-                        while let Some(out_frame) = self.resampler.run() {
+                        while let Some(out_frame) = self.resampler.run()? {
                             self.encoder.send_frame(out_frame)?;
                             self.receive_and_process_encoded_packets(octx, ost_time_base)?;
                         }
@@ -115,7 +115,7 @@ impl AudioTranscoder {
         self.decoder.send_eof()?;
         self.receive_and_process_decoded_frames(octx, ost_time_base, start_ms, end_ms, frame_ts)?;
 
-        if let Some(out_frame) = self.resampler.flush() {
+        if let Some(out_frame) = self.resampler.flush()? {
             self.encoder.send_frame(out_frame)?;
             self.receive_and_process_encoded_packets(octx, ost_time_base)?;
         }

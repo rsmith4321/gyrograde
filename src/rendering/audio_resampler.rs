@@ -60,9 +60,17 @@ impl AudioResampler {
         Ok(())
     }
 
-    pub fn run(&mut self) -> Option<&frame::Audio> {
+    fn make_buffer_writable(&mut self) -> Result<(), Error> {
+        // The encoder may retain a reference to the previous output's samples.
+        let result = unsafe { ffmpeg_next::ffi::av_frame_make_writable(self.buffer_frame.as_mut_ptr()) };
+        if result < 0 { return Err(Error::from(result)); }
+        Ok(())
+    }
+
+    pub fn run(&mut self) -> Result<Option<&frame::Audio>, Error> {
         let in_frame_samples = self.src_frame.samples();
         if self.src_frame_offset < in_frame_samples {
+            self.make_buffer_writable()?;
             let buf_space = self.chunk_size - self.buffer_frame_offset;
             let copy_samples = buf_space.min(in_frame_samples - self.src_frame_offset);
 
@@ -97,17 +105,18 @@ impl AudioResampler {
             if self.buffer_frame_offset >= self.chunk_size {
                 self.buffer_frame.set_samples(self.chunk_size);
                 self.buffer_frame_offset = 0;
-                return Some(&self.buffer_frame);
+                return Ok(Some(&self.buffer_frame));
             }
         }
 
-        None
+        Ok(None)
     }
 
-    pub fn flush(&mut self) -> Option<&frame::Audio> {
+    pub fn flush(&mut self) -> Result<Option<&frame::Audio>, Error> {
         if self.buffer_frame_offset > 0 {
             let missing_samples = self.chunk_size - self.buffer_frame_offset;
             if missing_samples > 0 {
+                self.make_buffer_writable()?;
                 let bytes_per_sample = self.resampler.output().format.bytes();
                 let dest_byte_offset = self.buffer_frame_offset * bytes_per_sample;
 
@@ -130,9 +139,62 @@ impl AudioResampler {
             self.buffer_frame.set_samples(self.chunk_size);
 
             self.buffer_frame_offset = 0;
-            Some(&self.buffer_frame)
+            Ok(Some(&self.buffer_frame))
         } else {
-            None
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ffmpeg_next::format::sample::Type;
+
+    fn input(sample_format: format::Sample, count: usize, pts: i64, value: u8) -> frame::Audio {
+        let mut audio = frame::Audio::new(sample_format, count, ChannelLayout::STEREO);
+        audio.set_rate(48000);
+        audio.set_pts(Some(pts));
+        for plane in 0..audio.planes() {
+            audio.data_mut(plane).fill(value);
+        }
+        audio
+    }
+
+    fn hold_samples(audio: &frame::Audio) -> frame::Audio {
+        // Simulate FFmpeg's av_frame_ref instead of making a deep Rust clone.
+        let reference = unsafe { ffmpeg_next::ffi::av_frame_clone(audio.as_ptr()) };
+        assert!(!reference.is_null());
+        unsafe { frame::Audio::wrap(reference) }
+    }
+
+    #[test]
+    fn refilling_and_padding_preserve_samples_referenced_by_ffmpeg() {
+        ffmpeg_next::init().unwrap();
+        for layout in [Type::Packed, Type::Planar] {
+            let format = format::Sample::I16(layout);
+            let params = (format, ChannelLayout::STEREO, 48000);
+            let mut resampler = AudioResampler::new(params, params, 16).unwrap();
+
+            resampler.new_frame(&mut input(format, 16, 0, 0x17)).unwrap();
+            let original = hold_samples(resampler.run().unwrap().unwrap());
+            resampler.new_frame(&mut input(format, 16, 16, 0x2A)).unwrap();
+            let replacement = resampler.run().unwrap().unwrap();
+            let sample_bytes = if layout == Type::Planar { 2 } else { 4 };
+            for plane in 0..original.planes() {
+                assert_eq!(&original.data(plane)[..16 * sample_bytes], vec![0x17; 16 * sample_bytes]);
+                assert_eq!(&replacement.data(plane)[..16 * sample_bytes], vec![0x2A; 16 * sample_bytes]);
+            }
+
+            resampler.new_frame(&mut input(format, 8, 32, 0x35)).unwrap();
+            assert!(resampler.run().unwrap().is_none());
+            let before_padding = hold_samples(&resampler.buffer_frame);
+            let padded = resampler.flush().unwrap().unwrap();
+            for plane in 0..padded.planes() {
+                assert_eq!(&padded.data(plane)[..8 * sample_bytes], vec![0x35; 8 * sample_bytes]);
+                assert_eq!(&padded.data(plane)[8 * sample_bytes..16 * sample_bytes], vec![0; 8 * sample_bytes]);
+                assert_eq!(&before_padding.data(plane)[8 * sample_bytes..16 * sample_bytes], vec![0x2A; 8 * sample_bytes]);
+            }
         }
     }
 }
