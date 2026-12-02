@@ -1,0 +1,270 @@
+name: GyroGrade Windows x64 candidate
+
+on:
+  push:
+    branches: [codex/windows-x64-candidate]
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        description: GyroGrade commit to build
+        required: true
+      ffmpeg_build_run:
+        description: Run retaining the pinned x64 slim FFmpeg archive
+        default: '38057762428'
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: windows-x64-candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  candidate:
+    if: github.repository == 'rsmith4321/gyrograde'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GYROFLOW_LENS_PROFILES: pinned
+      CARGO_BUILD_JOBS: '3'
+      RUSTUP_TOOLCHAIN: '1.99.0'
+      PYTHONUTF8: '1'
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.source_commit || github.sha }}
+          fetch-depth: 16
+          persist-credentials: false
+
+      - name: Select the app source commit
+        if: github.event_name == 'push'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $changed = @(git diff-tree --no-commit-id --name-only -r HEAD)
+          if ($changed.Count -ne 1 -or $changed[0] -ne '.github/workflows/windows-x64-candidate.yml') {
+            throw 'A push to this build branch must have a workflow-only commit atop the candidate source.'
+          }
+          $source = git log -1 --format=%H -- . ':(exclude).github/workflows/windows-x64-candidate.yml'
+          if (-not $source) { throw 'Could not identify the app source beneath the workflow changes.' }
+          git checkout --detach $source
+          git rev-parse HEAD
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+          architecture: x64
+
+      # The x64 build and native verification jobs both passed. The ARM64
+      # verification job does not affect this build artifact.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ffmpeg-slim-win64
+          path: ${{ runner.temp }}/ffmpeg-slim
+          run-id: ${{ inputs.ffmpeg_build_run || '38057762428' }}
+          github-token: ${{ github.token }}
+
+      - name: Set up pinned build inputs
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ProgressPreference = 'SilentlyContinue'
+          $root = $env:GITHUB_WORKSPACE
+          $tools = Join-Path $env:RUNNER_TEMP 'gg-deps'
+          New-Item -ItemType Directory -Force $tools, "$root/ext" | Out-Null
+          function Assert-Hash($file, $hash) {
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() -ne $hash) {
+              throw "SHA-256 mismatch: $file"
+            }
+          }
+          $ffmpeg = 'ffmpeg-n9.0.2-22-g46d8f462ee-win64-gpl-shared-9.0-gyroflowplus-slim'
+          $zip = "$env:RUNNER_TEMP/ffmpeg-slim/btbn/artifacts/$ffmpeg.zip"
+          Assert-Hash $zip '0926f6aca7b98307394f363973c0418cdb98ab61893f3f6a8de0e1be627a5de6'
+          Expand-Archive -LiteralPath $zip -DestinationPath "$root/ext"
+          "FFMPEG_DIR=$root/ext/$ffmpeg" >> $env:GITHUB_ENV
+          'FFMPEG_ARCH=x64' >> $env:GITHUB_ENV
+
+          $just = "$tools/just.zip"
+          Invoke-WebRequest 'https://github.com/casey/just/releases/download/1.58.0/just-1.58.0-x86_64-pc-windows-msvc.zip' -OutFile $just
+          Assert-Hash $just '759f16fb7aa17c5c8b9594b6d4a8c1a6630dfd042cf2b3ff84841454d3d188dc'
+          Expand-Archive -LiteralPath $just -DestinationPath "$tools/just"
+          "$tools/just" >> $env:GITHUB_PATH
+
+          $mdk = "$tools/mdk.7z"
+          Invoke-WebRequest 'https://github.com/wang-bin/mdk-sdk/releases/download/v0.39.0/mdk-sdk-windows-clang.7z' -OutFile $mdk
+          Assert-Hash $mdk 'b4663245fa77ceb598455098594437712898a678dbec440202380c2064f54925'
+          7z x -y "-o$tools/mdk" $mdk
+          $mdkLibs = @(Get-ChildItem "$tools/mdk" -Recurse -Filter mdk.lib | Where-Object { $_.Directory.Name -eq 'x64' })
+          if ($mdkLibs.Count -ne 1) { throw 'Expected one x64 MDK import library.' }
+          Assert-Hash $mdkLibs[0].FullName '14a76b29a737c957a28ffc420e456a94cd0a5d3a0779f886f6e3e4c704111805'
+          # The released MDK runtime differs from the public SDK's DLLs but its
+          # import library is identical. Reuse the exact reviewed runtime.
+          $prior = "$tools/reviewed-runtime.zip"
+          Invoke-WebRequest 'https://github.com/rsmith4321/gyrograde/releases/download/plus-v1.0.2/GyroGrade-1.0.2-r2-windows-x64.zip' -OutFile $prior
+          Assert-Hash $prior 'b44e365029c00797669bdf0a7f9ff948608d8ae483eabfdd225a75a982f08a17'
+          7z x -y "-o$tools/reviewed" $prior 'GyroGrade/mdk*.dll'
+          $mdkProvenance = Get-Content resources/notices/native/windows-x64/mdk-0.39.0-e89bc0b/PROVENANCE.json -Raw | ConvertFrom-Json
+          $mdkRoot = $mdkLibs[0].Directory.Parent.Parent.FullName
+          foreach ($dll in $mdkProvenance.staged) {
+            $file = "$tools/reviewed/GyroGrade/$($dll.name)"
+            Assert-Hash $file $dll.sha256
+            Copy-Item $file "$mdkRoot/bin/x64/$($dll.name)"
+          }
+          "MDK_SDK=$mdkRoot" >> $env:GITHUB_ENV
+
+          $ocio = "$tools/ocio.tar.gz"
+          Invoke-WebRequest 'https://codeload.github.com/AcademySoftwareFoundation/OpenColorIO/tar.gz/refs/tags/v2.4.2' -OutFile $ocio
+          Assert-Hash $ocio '2d8f2c47c40476d6e8cea9d878f6601d04f6d5642b47018eaafa9e9f833f3690'
+          tar -xf $ocio -C $tools
+          "OCIO_ROOT=$tools/ocio" >> $env:GITHUB_ENV
+
+          $profile = "$tools/profiles.cbor.gz"
+          $pin = Get-Content src/core/lens_profiles.pin -Raw | ConvertFrom-StringData
+          Invoke-WebRequest $pin.url -OutFile $profile
+          Assert-Hash $profile $pin.sha256
+          "GYROFLOW_LENS_PROFILES_FILE=$profile" >> $env:GITHUB_ENV
+          "LIBCLANG_PATH=$root/ext/llvm/bin" >> $env:GITHUB_ENV
+
+      - name: Select the x64 Visual Studio toolchain
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $installation = & $vswhere -latest -version '[18.0,19.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $installation) { throw 'Visual Studio 2026 x64 toolchain was not found.' }
+          $priorPath = $env:PATH -split ';'
+          Import-Module "$installation/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $installation -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          foreach ($name in @('INCLUDE', 'LIB', 'LIBPATH', 'VCToolsInstallDir', 'VCToolsRedistDir', 'VCINSTALLDIR', 'VCToolsVersion', 'WindowsSdkDir', 'WindowsSDKVersion', 'UniversalCRTSdkDir', 'UCRTVersion')) {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ($value) { "$name=$value" >> $env:GITHUB_ENV }
+          }
+          $env:PATH -split ';' | Where-Object { $_ -and $_ -notin $priorPath } | Add-Content $env:GITHUB_PATH
+          $env:VCToolsVersion
+          $env:WindowsSDKVersion
+
+      - name: Prepare Qt, Clang, OpenCV and OpenCL
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install 1.99.0 --profile minimal
+          rustc --version
+          git init ext/vcpkg
+          git -C ext/vcpkg fetch --depth=1 https://github.com/microsoft/vcpkg.git f451d04d496aa089e294a1a2d799a269788d47ba
+          git -C ext/vcpkg checkout --detach FETCH_HEAD
+          just -f _scripts/windows.just install-deps
+
+      - name: Build OpenColorIO 2.4.2
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tools = Split-Path -Parent $env:OCIO_ROOT
+          $env:CMAKE_POLICY_VERSION_MINIMUM = '3.5'
+          cmake -S "$tools/OpenColorIO-2.4.2" -B "$tools/ocio-build" -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release "-DCMAKE_INSTALL_PREFIX=$env:OCIO_ROOT" `
+            -DOCIO_INSTALL_EXT_PACKAGES=ALL -DBUILD_SHARED_LIBS=ON `
+            -DOCIO_BUILD_APPS=OFF -DOCIO_BUILD_TESTS=OFF -DOCIO_BUILD_GPU_TESTS=OFF -DOCIO_BUILD_PYTHON=OFF
+          cmake --build "$tools/ocio-build" --parallel 3
+          cmake --install "$tools/ocio-build"
+          if (-not (Test-Path "$env:OCIO_ROOT/bin/OpenColorIO_2_4.dll")) { throw 'OpenColorIO runtime was not installed.' }
+
+      - name: Test both color implementations and build a clean candidate
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:PATH = "$env:FFMPEG_DIR/bin;$env:OCIO_ROOT/bin;$env:PATH"
+          cargo test --locked --manifest-path tests/export-lut/Cargo.toml
+          cargo test --locked --manifest-path tests/export-lut/Cargo.toml --features ocio-runtime
+          just -f _scripts/windows.just deploy opencv,ocio-runtime false
+
+      - name: Audit and smoke-test the staged executable
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $stage = "$env:RUNNER_TEMP/gg-stage"
+          $manifest = '04dcf4dda54f98c5663534d49093dc56dd2caa13db2c39422477b40081115074'
+          python -m pip install --require-hashes -r _scripts/requirements-package.txt
+          python -I _scripts/notices/verify_native_notices.py resources/notices/native/windows-x64 --repo-root . --manifest-sha256 $manifest --require-release-complete
+          $minimum = (Get-Item _deployment/_binaries/win64/msvcp140.dll).VersionInfo.FileVersion.Split(' ')[0]
+          python _scripts/package_plus.py windows _deployment/_binaries/win64 $stage `
+            --binary target/x86_64-pc-windows-msvc/deploy/gyroflow.exe `
+            --deploy-receipt _deployment/_binaries/win64-deploy.json `
+            --msvc-redist-floor $minimum --licenses resources/notices --native-notices-sha256 $manifest
+          $exe = "$stage/GyroGrade/Gyroflow.exe"
+          $inventory = @(Get-ChildItem "$stage/GyroGrade" -Recurse -Filter '*.dll' | ForEach-Object {
+            [pscustomobject]@{
+              path = [IO.Path]::GetRelativePath("$stage/GyroGrade", $_.FullName).Replace('\', '/')
+              bytes = $_.Length
+              sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+          })
+          $reviewed = Get-Content resources/notices/native/windows-x64/MANIFEST.json -Raw | ConvertFrom-Json
+          $changes = @(Compare-Object $reviewed.staged_inventory $inventory -Property path, bytes, sha256)
+          @{manifest_sha256 = $manifest; inventory = $inventory; changes = $changes} |
+            ConvertTo-Json -Depth 4 | Set-Content "$stage/staged-dll-inventory.json"
+          if ($changes.Count -gt 0) {
+            Write-Warning "Staged DLLs differ from the reviewed release inventory. The comparison in the candidate artifact needs review before packaging for distribution."
+          }
+          $env:GYROGRADE_DATA_DIR = "$env:RUNNER_TEMP/gg-profile"
+          $env:PATH = "$env:SystemRoot/System32;$env:SystemRoot"
+          $version = & $exe --version
+          if ($version -notmatch '^GyroGrade v\d+\.\d+\.\d+') { throw "Unexpected app version: $version" }
+          Write-Output $version
+          $help = & $exe --help | Out-String
+          if ($help -notmatch '--gamma' -or $help -notmatch '--raw-stdout') { throw 'Feature flags missing from the staged CLI.' }
+
+      - name: Exercise raw output and custom filter export
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:GYROGRADE_BIN = "$env:RUNNER_TEMP/gg-stage/GyroGrade/Gyroflow.exe"
+          $env:PATH = "$env:FFMPEG_DIR/bin;$env:PATH"
+          python -m unittest discover -s tests/raw-video -v
+          python tests/export-lut/check_custom_filters.py $env:GYROGRADE_BIN --ffmpeg "$env:FFMPEG_DIR/bin/ffmpeg.exe"
+
+      - name: Verify the Windows preview shader with Direct3D 11
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $qt = "$env:GITHUB_WORKSPACE/ext/6.7.3/msvc2019_64"
+          $test = "$env:RUNNER_TEMP/gg-preview"
+          $env:PATH = "$qt/bin;$env:OCIO_ROOT/bin;$env:PATH"
+          $env:QSG_RHI_PREFER_SOFTWARE_RENDERER = '1'
+          cmake -S tests/ocio-preview -B $test -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_PREFIX_PATH=$qt;$env:OCIO_ROOT"
+          cmake --build $test --parallel 3
+          ctest --test-dir $test --output-on-failure
+
+      - name: Archive the audited candidate when the reviewed runtime matches
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Set-Location "$env:RUNNER_TEMP/gg-stage"
+          $comparison = Get-Content staged-dll-inventory.json -Raw | ConvertFrom-Json
+          if ($comparison.changes.Count -eq 0) {
+            7z a -tzip GyroGrade-windows-x64-candidate.zip GyroGrade
+          }
+
+      # Store candidate evidence for review without creating a release.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: '!cancelled()'
+        with:
+          name: gyrograde-windows-x64-candidate
+          path: |
+            _deployment/_binaries/win64/Gyroflow.exe
+            _deployment/_binaries/win64-deploy.json
+            ${{ runner.temp }}/gg-stage/**/BUILD.json
+            ${{ runner.temp }}/gg-stage/**/PACKAGE.json
+            ${{ runner.temp }}/gg-stage/staged-dll-inventory.json
+            ${{ runner.temp }}/gg-stage/GyroGrade-windows-x64-candidate.zip
+            ${{ runner.temp }}/gg-stage/GyroGrade-source-*.tar
+            ${{ runner.temp }}/gg-preview/results.json
+          if-no-files-found: warn
+          retention-days: 7
