@@ -4,6 +4,13 @@
 use ffmpeg_next::{ ffi, format, frame, software };
 use crate::rendering::FFmpegError;
 
+// Encoders, filters, or autosync can still hold an AVBufferRef after a frame was submitted.
+pub(super) fn make_frame_writable(frame: &mut frame::Video) -> Result<(), FFmpegError> {
+    let result = unsafe { ffi::av_frame_make_writable(frame.as_mut_ptr()) };
+    if result < 0 { return Err(ffmpeg_next::Error::from(result).into()); }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct Converter {
     pub convert_to: Option<software::scaling::Context>,
@@ -47,6 +54,8 @@ impl<'a> Converter {
             let convert_from = self.convert_from.as_mut().ok_or(FFmpegError::ConverterEmpty)?;
             let convert_to = self.convert_to.as_mut().ok_or(FFmpegError::ConverterEmpty)?;
 
+            make_frame_writable(sw_frame_converted)?;
+            make_frame_writable(sw_frame_converted_out)?;
             convert_from.run(frame, sw_frame_converted)?;
 
             cb(sw_frame_converted, sw_frame_converted_out);
@@ -73,6 +82,7 @@ impl<'a> Converter {
             let sw_frame_converted = self.sw_frame_converted.as_mut().ok_or(FFmpegError::FrameEmpty)?;
             let convert_to = self.convert_to.as_mut().ok_or(FFmpegError::ConverterEmpty)?;
 
+            make_frame_writable(sw_frame_converted)?;
             convert_to.run(frame, sw_frame_converted)?;
 
             Ok(unsafe { frame::Video::wrap(ffi::av_frame_clone(sw_frame_converted.as_ptr())) })

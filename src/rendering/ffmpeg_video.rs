@@ -6,7 +6,7 @@ use ffmpeg_next::{ ffi, codec, decoder, encoder, format, frame, picture, softwar
 use super::ffmpeg_processor::Status;
 use super::ffmpeg_processor::FFmpegError;
 use super::ffmpeg_processor::FrameTimestamps;
-use super::ffmpeg_video_converter::Converter;
+use super::ffmpeg_video_converter::{Converter, make_frame_writable};
 
 pub struct FrameBuffers {
     pub sw_frame: frame::Video,
@@ -57,6 +57,9 @@ pub struct VideoTranscoder<'a> {
     pub codec_supported_formats: Vec<format::Pixel>,
 
     pub encoder_converter: Option<software::scaling::Context>,
+    pub export_lut: Option<super::export_lut::ExportLut>,
+    pub video_filter: Option<super::video_filter::VideoFilter>,
+    pub(super) raw_cadence: Option<crate::cli_raw::RawFrameCadence>,
 
     pub decode_only: bool,
     pub gpu_decoding: bool,
@@ -192,14 +195,21 @@ impl<'a> VideoTranscoder<'a> {
         let mut frame = frame::Video::empty();
         let mut sw_frame = &mut self.buffers.sw_frame;
 
-        while decoder.receive_frame(&mut frame).is_ok() {
+        while super::ffmpeg_processor::received(decoder.receive_frame(&mut frame))? {
             let time_base = self.encoder_params.time_base.unwrap();
 
-            if let Some(mut ts) = frame.timestamp() {
+            let timestamp = frame.timestamp();
+            if timestamp.is_none() && self.raw_cadence.is_some() {
+                return Err(FFmpegError::RawOutputTiming("Raw stdout requires timestamps on every source frame".into()));
+            }
+            if let Some(mut ts) = timestamp {
                 let timestamp_us = ts;
                 let timestamp_ms = timestamp_us as f64 / 1000.0;
 
                 if start_ms.is_none() || timestamp_ms >= start_ms.unwrap() {
+                    if let Some(cadence) = self.raw_cadence.as_mut() {
+                        cadence.observe(timestamp_us).map_err(FFmpegError::RawOutputTiming)?;
+                    }
                     if frame_ts.first.is_none() {
                         frame_ts.first = Some(timestamp_us);
                     }
@@ -217,6 +227,9 @@ impl<'a> VideoTranscoder<'a> {
                             hw_formats = Some(unsafe { super::ffmpeg_hw::get_transfer_formats_from_gpu(frame.as_mut_ptr()) });
                             // log::debug!("Hardware transfer formats from GPU: {:?}", hw_formats);
                             // retrieve data from GPU to CPU
+                            if unsafe { !(*sw_frame.as_ptr()).buf[0].is_null() } {
+                                make_frame_writable(sw_frame)?;
+                            }
                             ffmpeg!(ffi::av_hwframe_transfer_data(sw_frame.as_mut_ptr(), frame.as_mut_ptr(), 0); FromHWTransferError);
                             ffmpeg!(ffi::av_frame_copy_props(sw_frame.as_mut_ptr(), frame.as_mut_ptr()); FromHWTransferError);
                             &mut sw_frame
@@ -257,6 +270,9 @@ impl<'a> VideoTranscoder<'a> {
                     // Process frame
                     if self.decode_only || self.processing_order == ProcessingOrder::PreConversion {
                         if let Some(ref mut cb) = self.on_frame_callback {
+                            if let Some(out_frame) = self.buffers.output_frame_pre.as_mut() {
+                                make_frame_writable(out_frame)?;
+                            }
                             cb(timestamp_us, input_frame, self.buffers.output_frame_pre.as_mut(), &mut self.converter, &mut rate_control)?;
                         }
                     }
@@ -328,29 +344,15 @@ impl<'a> VideoTranscoder<'a> {
                                     software::scaling::flag::Flags::from_bits_truncate(self.ffmpeg_interpolation),
                                 )?;
 
-                                unsafe {
-                                    use std::os::raw::c_int;
-                                    // let mut dummy: [c_int; 4] = [0; 4];
-                                    let mut src_range: c_int = 0;
-                                    let mut dst_range: c_int = 0;
-                                    // let mut brightness: c_int = 0;
-                                    // let mut contrast: c_int = 0;
-                                    // let mut saturation: c_int = 0;
-                                    // ffi::sws_getColorspaceDetails(conv.as_mut_ptr(), &mut dummy.as_mut_ptr(), &mut src_range, &mut dummy.as_mut_ptr(), &mut dst_range, &mut brightness, &mut contrast, &mut saturation);
-                                    let coefs = ffi::sws_getCoefficients(ffi::SWS_CS_ITU709);
-                                    if final_frame.color_range() == util::color::Range::JPEG {
-                                        src_range |= 1;
-                                    }
-                                    if self.buffers.converted_frame.color_range() == util::color::Range::JPEG {
-                                        dst_range |= 1;
-                                    }
-                                    ffi::sws_setColorspaceDetails(conv.as_mut_ptr(), coefs, src_range, coefs, dst_range, 0, 1 << 16, 1 << 16);
-                                    //self.encoder.as_mut().ok_or(FFmpegError::EncoderNotFound)?.set_color_range(self.buffers.converted_frame.color_range());
-                                }
+                                super::ffmpeg_encoder_color::configure(&mut conv, final_frame, &self.buffers.converted_frame, false)?;
                                 self.encoder_converter = Some(conv);
                             }
                             let conv = self.encoder_converter.as_mut().ok_or(FFmpegError::EncoderConverterEmpty)?;
                             let buff = &mut self.buffers.converted_frame;
+                            if self.export_lut.is_some() {
+                                super::ffmpeg_encoder_color::configure(conv, final_frame, buff, true)?;
+                            }
+                            make_frame_writable(buff)?;
                             conv.run(final_frame, buff)?;
                             final_frame = buff;
                         }
@@ -363,10 +365,26 @@ impl<'a> VideoTranscoder<'a> {
                                     self.buffers.output_frame_post = Some(out_frame);
                                 }
 
-                                cb(timestamp_us, final_frame, self.buffers.output_frame_post.as_mut(), &mut self.converter, &mut rate_control)?;
-
-                                final_frame = self.buffers.output_frame_post.as_mut().unwrap();
+                                let out_frame = self.buffers.output_frame_post.as_mut().unwrap();
+                                make_frame_writable(out_frame)?;
+                                cb(timestamp_us, final_frame, Some(out_frame), &mut self.converter, &mut rate_control)?;
+                                final_frame = out_frame;
                             }
+                        }
+
+                        // Custom filters run on stabilized frames before the app’s grading controls.
+                        let mut filtered_frame;
+                        if let Some(filter) = self.video_filter.as_mut() {
+                            final_frame.set_pts(Some(rate_control.out_timestamp_us));
+                            filtered_frame = filter.apply(final_frame).map_err(FFmpegError::VideoFilter)?;
+                            final_frame = &mut filtered_frame;
+                        }
+
+                        // Apply the chosen LUT after stabilization and before the single encode.
+                        let mut lut_frame;
+                        if let Some(lut) = self.export_lut.as_mut() {
+                            lut_frame = lut.apply(final_frame).map_err(FFmpegError::ExportLut)?;
+                            final_frame = &mut lut_frame;
                         }
 
                         if self.encoder.is_none() {
@@ -446,20 +464,9 @@ impl<'a> VideoTranscoder<'a> {
                             }
                             ts += rate_control.repeat_interval;
 
-                            // Copy of receive_and_process_encoded_packets
-                            let ost_time_base = ost_time_bases[self.output_index.unwrap_or_default()];
-                            let octx = octx.as_mut().unwrap();
-                            let time_base = self.encoder_params.time_base.unwrap();//self.decoder.as_ref().ok_or(FFmpegError::DecoderNotFound)?.time_base();
-                            let mut encoded = Packet::empty();
-                            while encoder.receive_packet(&mut encoded).is_ok() {
-                                encoded.set_stream(self.output_index.unwrap_or_default());
-                                encoded.rescale_ts(time_base, ost_time_base);
-                                if octx.format().name().contains("image") {
-                                    encoded.write(octx)?;
-                                } else {
-                                    encoded.write_interleaved(octx)?;
-                                }
-                            }
+                            let output_index = self.output_index.unwrap_or_default();
+                            Self::drain_packets(encoder, octx.as_mut().unwrap(), output_index,
+                                time_base, ost_time_bases[output_index])?;
                         }
                     }
                     if let Some(last_ts) = frame_ts.last_video {
@@ -484,17 +491,25 @@ impl<'a> VideoTranscoder<'a> {
     }
 
     pub fn receive_and_process_encoded_packets(&mut self, octx: &mut format::context::Output, ost_time_base: Rational) -> Result<(), FFmpegError> {
-        if !self.decode_only {
-            let time_base = self.encoder_params.time_base.unwrap();//self.decoder.as_ref().ok_or(FFmpegError::DecoderNotFound)?.time_base();
-            let mut encoded = Packet::empty();
-            while self.encoder.as_mut().ok_or(FFmpegError::EncoderNotFound)?.receive_packet(&mut encoded).is_ok() {
-                encoded.set_stream(self.output_index.unwrap_or_default());
-                encoded.rescale_ts(time_base, ost_time_base);
-                if octx.format().name().contains("image") {
-                    encoded.write(octx)?;
-                } else {
-                    encoded.write_interleaved(octx)?;
-                }
+        if self.decode_only {
+            return Ok(());
+        }
+        let encoder = self.encoder.as_mut().ok_or(FFmpegError::EncoderNotFound)?;
+        Self::drain_packets(encoder, octx, self.output_index.unwrap_or_default(),
+            self.encoder_params.time_base.unwrap(), ost_time_base)
+    }
+
+    fn drain_packets(encoder: &mut encoder::video::Video, octx: &mut format::context::Output,
+        output_index: usize, time_base: Rational, ost_time_base: Rational) -> Result<(), FFmpegError>
+    {
+        let mut packet = Packet::empty();
+        while super::ffmpeg_processor::received(encoder.receive_packet(&mut packet))? {
+            packet.set_stream(output_index);
+            packet.rescale_ts(time_base, ost_time_base);
+            if octx.format().name().contains("image") {
+                packet.write(octx)?;
+            } else {
+                packet.write_interleaved(octx)?;
             }
         }
         Ok(())

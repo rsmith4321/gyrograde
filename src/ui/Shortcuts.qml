@@ -310,7 +310,7 @@ Item {
             // Save
             window.renderBtn.isAddToQueue = true;
             videoArea.vid.grabToImage(function(result) {
-                render_queue.add(window.getAdditionalProjectDataJson(), controller.image_to_b64(result.image));
+                render_queue.add(window.getAdditionalProjectDataJson(), controller.image_to_b64(result.image), false);
                 if (new_id > 0) {
                     const data = render_queue.get_gyroflow_data(new_id);
                     videoArea.loadGyroflowData(JSON.parse(data), new_id);

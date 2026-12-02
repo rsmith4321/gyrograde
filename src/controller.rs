@@ -2,6 +2,7 @@
 // Copyright © 2021-2022 Adrian <adrian.eddy at gmail>
 
 use itertools::Itertools;
+use cpp::*;
 use qmetaobject::*;
 use nalgebra::Vector4;
 use std::sync::Arc;
@@ -224,8 +225,11 @@ pub struct Controller {
     init_calibrator: qt_method!(fn(&mut self)),
 
     get_urls_from_gyroflow_file: qt_method!(fn(&mut self, url: QUrl) -> QStringList),
+    get_urls_from_gyroflow_data: qt_method!(fn(&mut self, data: QString) -> QStringList),
     get_version_from_gyroflow_file: qt_method!(fn(&mut self, url: QUrl) -> u32),
     import_gyroflow_file: qt_method!(fn(&mut self, url: QUrl)),
+    import_queued_project: qt_method!(fn(&mut self, url: QUrl, queued_color: QString)),
+    import_queued_snapshot: qt_method!(fn(&mut self, data: QString)),
     import_gyroflow_data: qt_method!(fn(&mut self, data: QString)),
     gyroflow_file_loaded: qt_signal!(obj: QJsonObject),
     export_gyroflow_file: qt_method!(fn(&self, url: QUrl, typ: QString, additional_data: QJsonObject)),
@@ -257,6 +261,14 @@ pub struct Controller {
     copy_to_clipboard: qt_method!(fn(&self, text: QString)),
 
     image_to_b64: qt_method!(fn(&self, img: QImage) -> QString),
+    prepare_preview_grade: qt_method!(fn(&self, exposure: f64, saturation: f64, warmth: f64, tint: f64) -> QString),
+    prepare_preview_tone: qt_method!(fn(&self, shadows: f64, highlights: f64) -> QString),
+    prepare_preview_lut: qt_method!(fn(&self, url: QUrl) -> QString),
+    ocio_runtime_enabled: qt_method!(fn(&self) -> bool),
+    prepare_preview_ocio: qt_method!(fn(&self, request_id: i32, lut_url: QUrl, brightness: f64, contrast: f64, shadows: f64, highlights: f64, exposure: f64, saturation: f64, warmth: f64, tint: f64)),
+    ocio_preview_ready: qt_signal!(result: QString),
+    create_ocio_preview_texture: qt_method!(fn(&self, parent: QJSValue, error_target: QJSValue, token: QString) -> QVariant),
+    release_ocio_preview_texture: qt_method!(fn(&self, item: QJSValue)),
     export_preset: qt_method!(fn(&self, url: QUrl, data: QJsonObject, save_type: QString, preset_name: QString) -> QString),
     export_full_metadata: qt_method!(fn(&self, url: QUrl, gyro_url: QUrl)),
     export_parsed_metadata: qt_method!(fn(&self, url: QUrl)),
@@ -320,6 +332,9 @@ pub struct Controller {
 
     ongoing_computations: BTreeSet<u64>,
     optical_analysis_running: bool,
+
+    #[cfg(feature = "ocio-runtime")]
+    ocio_preview_state: Arc<parking_lot::Mutex<crate::qt_gpu::ocio_preview::PreviewState>>,
 
     pub stabilizer: Arc<StabilizationManager>,
 }
@@ -863,7 +878,7 @@ impl Controller {
                 self.loading_gyro_in_progress = true;
                 self.loading_gyro_in_progress_changed();
                 core::run_threaded(move || {
-                    let mut additional_data = serde_json::Value::Object(serde_json::Map::new());
+                    let mut additional_data = serde_json::json!({ "source_url": &url });
                     let additional_obj = additional_data.as_object_mut().unwrap();
 
                     {
@@ -1016,6 +1031,9 @@ impl Controller {
                 self.chart_data_changed();
 
                 vid.setSurfaceSize(new_w, new_h);
+                // Surface changes must synchronize the scene-graph texture,
+                // not only redraw the existing (possibly 32x32 placeholder) one.
+                (vid as &dyn qmetaobject::qtdeclarative::QQuickItem).update();
                 vid.setRotation(vid.getRotation());
                 // vid.setCurrentFrame(vid.currentFrame);
             }
@@ -1417,54 +1435,47 @@ impl Controller {
     }
     fn get_urls_from_gyroflow_file(&mut self, url: QUrl) -> QStringList {
         let url = util::qurl_to_encoded(url);
-        let mut ret = vec![QString::default(); 2];
-        if let Ok(data) = filesystem::read(&url) {
-            if let Ok(serde_json::Value::Object(obj)) = serde_json::from_slice(&data) {
-                let mut org_video_url = obj.get("videofile").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                if !org_video_url.is_empty() && !org_video_url.contains("://") {
-                    org_video_url = filesystem::path_to_url(&org_video_url);
-                }
-                #[cfg(any(target_os = "macos", target_os = "ios"))]
-                if let Some(v) = obj.get("videofile_bookmark").and_then(|x| x.as_str()).filter(|x| !x.is_empty()) {
-                    let (resolved, _is_stale) = filesystem::apple::resolve_bookmark(v, Some(&url));
-                    if !resolved.is_empty() { org_video_url = resolved; }
-                }
+        let project = filesystem::read(&url).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default();
+        self.get_project_urls(&project, Some(&url))
+    }
 
-                if let Some(seq_start) = obj.get("image_sequence_start").and_then(|x| x.as_i64()) {
-                    self.image_sequence_start = seq_start as i32;
-                }
-                if let Some(seq_fps) = obj.get("image_sequence_fps").and_then(|x| x.as_f64()) {
-                    self.image_sequence_fps = seq_fps;
-                }
-                if !org_video_url.is_empty() {
-                    let video_path = StabilizationManager::get_new_videofile_url(&org_video_url, Some(&url), self.image_sequence_start as u32);
-                    ret[0] = QString::from(video_path);
-                }
+    fn get_urls_from_gyroflow_data(&mut self, data: QString) -> QStringList {
+        let project = serde_json::from_str(&data.to_string()).unwrap_or_default();
+        self.get_project_urls(&project, None)
+    }
 
-                if let Some(serde_json::Value::Object(gyro)) = obj.get("gyro_source") {
-                    let mut gyro_url = gyro.get("filepath").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    if !gyro_url.is_empty() && !gyro_url.contains("://") {
-                        gyro_url = filesystem::path_to_url(&gyro_url);
-                    }
-                    #[cfg(any(target_os = "macos", target_os = "ios"))]
-                    if let Some(v) = obj.get("filepath_bookmark").and_then(|x| x.as_str()).filter(|x| !x.is_empty()) {
-                        let (resolved, _is_stale) = filesystem::apple::resolve_bookmark(v, Some(&url));
-                        if !resolved.is_empty() { gyro_url = resolved; }
-                    }
-
-                    if !gyro_url.is_empty() {
-                        let gyro_url = StabilizationManager::get_new_videofile_url(&gyro_url, Some(&url), self.image_sequence_start as u32);
-                        ret[1] = QString::from(gyro_url);
-                    }
-                }
-            } else {
-                ::log::error!("Failed to parse json: {}", unsafe { std::str::from_utf8_unchecked(&data) });
+    fn get_project_urls(&mut self, project: &serde_json::Value, project_url: Option<&str>) -> QStringList {
+        let media_url = |owner: &serde_json::Value, path_key: &str, _bookmark_key: &str| {
+            let url = owner.get(path_key).and_then(|value| value.as_str()).unwrap_or_default();
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            if let Some(bookmark) = owner.get(_bookmark_key).and_then(|value| value.as_str()).filter(|s| !s.is_empty()) {
+                let (resolved, _) = filesystem::apple::resolve_bookmark(bookmark, project_url);
+                if !resolved.is_empty() { return resolved; }
             }
+            filesystem::path_to_url(url)
+        };
+        if let Some(seq_start) = project.get("image_sequence_start").and_then(|x| x.as_i64()) {
+            self.image_sequence_start = seq_start as i32;
         }
-        QStringList::from_iter(ret.into_iter())
+        if let Some(seq_fps) = project.get("image_sequence_fps").and_then(|x| x.as_f64()) {
+            self.image_sequence_fps = seq_fps;
+        }
+        let video_url = media_url(project, "videofile", "videofile_bookmark");
+        let gyro_url = project.get("gyro_source").map(|gyro| media_url(gyro, "filepath", "filepath_bookmark")).unwrap_or_default();
+        QStringList::from_iter([video_url, gyro_url].into_iter().map(|url| {
+            if url.is_empty() { QString::default() }
+            else { QString::from(StabilizationManager::get_new_videofile_url(&url, project_url, self.image_sequence_start as u32)) }
+        }))
     }
 
     fn import_gyroflow_file(&mut self, url: QUrl) {
+        self.import_gyroflow_file_with_color(url, None);
+    }
+    /// Edit on a queued project job: the job's own colour travels with this import only
+    fn import_queued_project(&mut self, url: QUrl, queued_color: QString) {
+        self.import_gyroflow_file_with_color(url, serde_json::from_str(&queued_color.to_string()).ok());
+    }
+    fn import_gyroflow_file_with_color(&mut self, url: QUrl, queued_color: Option<serde_json::Value>) {
         let url = util::qurl_to_encoded(url);
         let progress = util::qt_queued_callback_mut(QPointer::from(self as &Self), move |this, progress: f64| {
             this.loading_gyro_in_progress = progress < 1.0;
@@ -1490,10 +1501,19 @@ impl Controller {
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
             cancel_flag.store(false, SeqCst);
-            finished(stab.import_gyroflow_file(&url, false, progress, cancel_flag, false));
+            let result = stab.import_gyroflow_file(&url, false, progress, cancel_flag, false);
+            finished(result.map(|obj| rendering::render_queue::with_queued_color(obj, queued_color.as_ref())));
         });
     }
     fn import_gyroflow_data(&mut self, data: QString) {
+        self.import_gyroflow_data_internal(data, false);
+    }
+
+    fn import_queued_snapshot(&mut self, data: QString) {
+        self.import_gyroflow_data_internal(data, true);
+    }
+
+    fn import_gyroflow_data_internal(&mut self, data: QString, queued: bool) {
         let progress = util::qt_queued_callback_mut(QPointer::from(self as &Self), move |this, progress: f64| {
             this.loading_gyro_in_progress = progress < 1.0;
             this.loading_gyro_progress(progress);
@@ -1506,6 +1526,7 @@ impl Controller {
 
             let obj = this.import_gyroflow_internal(obj);
             this.gyroflow_file_loaded(obj);
+            if queued { this.project_file_url_changed(); }
         });
 
         let stab = self.stabilizer.clone();
@@ -1518,7 +1539,13 @@ impl Controller {
             }
             cancel_flag.store(false, SeqCst);
             let mut is_preset = false;
-            finished(stab.import_gyroflow_data(data.to_string().as_bytes(), false, None, progress, cancel_flag, &mut is_preset, false));
+            let imported = stab.import_gyroflow_data(data.to_string().as_bytes(), false, None, progress, cancel_flag, &mut is_preset, false);
+            if queued {
+                if let Ok(project) = &imported {
+                    stab.input_file.write().project_file_url = rendering::render_queue::queued_snapshot_project_file(project);
+                }
+            }
+            finished(imported);
         });
     }
     fn import_gyroflow_internal(&mut self, result: Result<serde_json::Value, gyroflow_core::GyroflowCoreError>) -> QJsonObject {
@@ -1722,33 +1749,18 @@ impl Controller {
         let update = util::qt_queued_callback_mut(QPointer::from(self as &Self), |this, (version, changelog): (String, String)| {
             this.updates_available(QString::from(version), QString::from(changelog))
         });
+        let suffix = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("macos", "aarch64") => "mac-arm64.dmg",
+            ("windows", "x86_64") => "windows-x64.zip",
+            _ => return,
+        };
         core::run_threaded(move || {
-            if let Ok(Ok(body)) = ureq::get("https://api.github.com/repos/gyroflow/gyroflow/releases").call().map(|x| x.into_body().read_to_string()) {
-                if let Ok(v) = serde_json::from_str(&body) as serde_json::Result<serde_json::Value> {
-                    if let Some(v) = v.as_array() {
-                        for itm in v {
-                            if let Some(obj) = itm.as_object() {
-                                let name = obj.get("name").and_then(|x| x.as_str());
-                                let body = obj.get("body").and_then(|x| x.as_str());
-                                let is_prerelease = obj.get("prerelease").and_then(|x| x.as_bool()).unwrap_or_default();
-                                if is_prerelease { continue; }
-
-                                if let Some(name) = name {
-                                    ::log::info!("Latest version: {}, current version: {}", name, util::get_version());
-
-                                    if let Ok(latest_version) = semver::Version::parse(name.trim_start_matches('v')) {
-                                        if let Ok(this_version) = semver::Version::parse(env!("CARGO_PKG_VERSION")) {
-                                            if latest_version > this_version {
-                                                update((name.to_owned(), body.unwrap_or_default().to_owned()));
-                                            }
-                                        }
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
+            let response = ureq::get("https://api.github.com/repos/rsmith4321/gyrograde/releases")
+                .call().and_then(|response| response.into_body().read_to_string());
+            let Ok(body) = response else { return; };
+            let Ok(releases) = serde_json::from_str::<Vec<serde_json::Value>>(&body) else { return; };
+            if let Some((tag, notes)) = available_desktop_update(&releases, env!("CARGO_PKG_VERSION"), suffix) {
+                update((tag.into(), notes.into()));
             }
         });
     }
@@ -2660,6 +2672,123 @@ impl Controller {
 
     // Utilities
     fn get_username(&self) -> QString { let realname = whoami::realname().unwrap_or_default(); QString::from(if realname.is_empty() { whoami::username().unwrap_or_default() } else { realname }) }
+    fn ocio_runtime_enabled(&self) -> bool { cfg!(feature = "ocio-runtime") }
+    fn prepare_preview_ocio(&self, request_id: i32, lut_url: QUrl, brightness: f64, contrast: f64, shadows: f64, highlights: f64, exposure: f64, saturation: f64, warmth: f64, tint: f64) {
+        #[cfg(feature = "ocio-runtime")]
+        {
+            let settings = rendering::ocio_runtime::Settings { brightness, contrast, shadows, highlights, exposure, saturation, warmth, tint };
+            let state = self.ocio_preview_state.clone();
+            {
+                let mut guard = state.lock();
+                guard.generation = guard.generation.wrapping_add(1);
+                let generation = guard.generation;
+                guard.pending = Some((generation, request_id, settings, util::qurl_to_encoded(lut_url)));
+                if guard.running { return; }
+                guard.running = true;
+            }
+            let finished = util::qt_queued_callback(QPointer::from(self as &Self), |this, (generation, request_id, result): (u64, i32, Result<crate::qt_gpu::ocio_preview::PreparedPreview, String>)| {
+                if this.ocio_preview_state.lock().generation != generation { return; }
+                match result {
+                    Ok(preview) => {
+                        let data = serde_json::json!({ "request_id": request_id, "source": preview.source, "active": preview.active, "texture_token": preview.texture_token() });
+                        // Keep the RAII lease alive through the synchronous GUI
+                        // signal so QML can claim its native texture/asset item.
+                        this.ocio_preview_ready(QString::from(data.to_string()));
+                    },
+                    Err(error) => this.ocio_preview_ready(QString::from(serde_json::json!({ "request_id": request_id, "error": error }).to_string())),
+                }
+            });
+            // Coalesce requests onto one worker. A slow compile cannot create an
+            // unbounded queue of shader jobs, and obsolete completions are ignored.
+            core::run_threaded(move || loop {
+                let job = {
+                    let mut guard = state.lock();
+                    // The worker is the only remaining owner after controller
+                    // destruction. Discard its pending request instead of compiling.
+                    if Arc::strong_count(&state) == 1 { guard.pending = None; guard.running = false; break; }
+                    match guard.pending.take() {
+                        Some(job) => job,
+                        None => { guard.running = false; break; },
+                    }
+                };
+                let (generation, request_id, settings, lut_url) = job;
+                let result = crate::qt_gpu::ocio_preview::prepare(settings, &lut_url);
+                if state.lock().generation == generation { finished((generation, request_id, result)); }
+            });
+        }
+        #[cfg(not(feature = "ocio-runtime"))]
+        {
+            let _ = (lut_url, brightness, contrast, shadows, highlights, exposure, saturation, warmth, tint);
+            self.ocio_preview_ready(QString::from(serde_json::json!({ "request_id": request_id, "error": "The experimental OCIO runtime is not enabled." }).to_string()));
+        }
+    }
+    fn create_ocio_preview_texture(&self, parent: QJSValue, error_target: QJSValue, token: QString) -> QVariant {
+        #[cfg(feature = "ocio-runtime")]
+        { crate::qt_gpu::ocio_preview::create_texture(parent, error_target, token) }
+        #[cfg(not(feature = "ocio-runtime"))]
+        { let _ = (parent, error_target, token); QVariant::default() }
+    }
+    fn release_ocio_preview_texture(&self, item: QJSValue) {
+        #[cfg(feature = "ocio-runtime")]
+        crate::qt_gpu::ocio_preview::retire_texture(item);
+        #[cfg(not(feature = "ocio-runtime"))]
+        let _ = item;
+    }
+    fn prepare_preview_grade(&self, exposure: f64, saturation: f64, warmth: f64, tint: f64) -> QString {
+        let result = rendering::basic_grade::BasicGrade::new(rendering::basic_grade::BasicGradeSettings { exposure, saturation, warmth, tint });
+        QString::from(match result {
+            Ok(g) => serde_json::json!({ "gains": g.gains, "saturation": g.saturation, "active": g.is_active() }).to_string(),
+            Err(error) => serde_json::json!({ "error": error }).to_string(),
+        })
+    }
+    fn prepare_preview_tone(&self, shadows: f64, highlights: f64) -> QString {
+        let result = (|| -> Result<String, String> {
+            let tone = rendering::tone_curve::ToneCurve::new(shadows, highlights)?;
+            let Some(tone) = tone else { return Ok(String::new()); };
+            let data = tone.texture_bytes();
+            let ptr = data.as_ptr();
+            let png = cpp!(unsafe [ptr as "const unsigned char *"] -> QString as "QString" {
+                QImage image(ptr, 256, 33, 256 * 3, QImage::Format_RGB888);
+                QByteArray bytes;
+                QBuffer buffer(&bytes);
+                buffer.open(QIODevice::WriteOnly);
+                if (!image.save(&buffer, "PNG")) return QString();
+                return QStringLiteral("data:image/png;base64,") + QString::fromLatin1(bytes.toBase64());
+            });
+            if png.is_empty() { return Err("Could not prepare the video tone preview.".into()); }
+            Ok(png.to_string())
+        })();
+        QString::from(match result {
+            Ok(source) => serde_json::json!({ "source": source }).to_string(),
+            Err(error) => serde_json::json!({ "error": error }).to_string(),
+        })
+    }
+    fn prepare_preview_lut(&self, url: QUrl) -> QString {
+        let result = (|| -> Result<serde_json::Value, String> {
+            let mut file = filesystem::open_file(&util::qurl_to_encoded(url), false, false).map_err(|e| e.to_string())?;
+            let bytes = rendering::cube_lut::CubeLut::read_bounded(file.get_file())?;
+            let cube = rendering::cube_lut::CubeLut::parse(&bytes)?;
+            #[cfg(feature = "ocio-runtime")]
+            return Ok(serde_json::json!({ "size": cube.size }));
+            #[cfg(not(feature = "ocio-runtime"))]
+            {
+            let (width, height, data) = cube.atlas();
+            let width = width as i32; let height = height as i32;
+            let ptr = data.as_ptr();
+            let png = cpp!(unsafe [ptr as "const unsigned char *", width as "int", height as "int"] -> QString as "QString" {
+                QImage image(ptr, width, height, width * 3, QImage::Format_RGB888);
+                QByteArray bytes;
+                QBuffer buffer(&bytes);
+                buffer.open(QIODevice::WriteOnly);
+                if (!image.save(&buffer, "PNG")) return QString();
+                return QStringLiteral("data:image/png;base64,") + QString::fromLatin1(bytes.toBase64());
+            });
+            if png.is_empty() { return Err("Could not prepare the LUT preview texture.".into()); }
+            Ok(serde_json::json!({ "size": cube.size, "source": png.to_string() }))
+            }
+        })();
+        QString::from(match result { Ok(v) => v.to_string(), Err(e) => serde_json::json!({ "error": e }).to_string() })
+    }
     fn image_to_b64(&self, img: QImage) -> QString { util::image_to_b64(img) }
     fn copy_to_clipboard(&self, text: QString) { util::copy_to_clipboard(text) }
     fn data_folder(&self) -> QUrl { QUrl::from(QString::from(gyroflow_core::filesystem::path_to_url(gyroflow_core::settings::data_dir().to_str().unwrap_or_default()))) }
@@ -2669,6 +2798,7 @@ impl Controller {
 pub struct Filesystem {
     base: qt_base_class!(trait QObject),
 
+    same_file:                qt_method!(fn(&self, first: QUrl, second: QUrl) -> bool),
     exists_in_folder:         qt_method!(fn(&self, folder: QUrl, filename: QString) -> bool),
     can_create_file:          qt_method!(fn(&self, folder: QUrl, filename: QString) -> bool),
     exists:                   qt_method!(fn(&self, url: QUrl) -> bool),
@@ -2689,9 +2819,47 @@ pub struct Filesystem {
     save_allowed_folders:     qt_method!(fn(&self)),
     restore_allowed_folders:  qt_method!(fn(&self)),
     get_next_file_url:        qt_method!(fn(&self, current_url: QUrl, index: i32) -> QUrl),
+    list_lut_files:           qt_method!(fn(&self, folder: QUrl) -> QString),
     url_opened:               qt_signal!(url: QUrl),
 }
+fn available_desktop_update<'a>(releases: &'a [serde_json::Value], installed: &str, suffix: &str) -> Option<(&'a str, &'a str)> {
+    let installed = semver::Version::parse(installed).ok()?;
+    releases.iter().filter_map(|release| {
+        if release["draft"] == true || release["prerelease"] == true { return None; }
+        let tag = release["tag_name"].as_str()?;
+        let version = semver::Version::parse(tag.strip_prefix("plus-v")?).ok()?;
+        let prefix = format!("GyroGrade-{version}-");
+        let available = release["assets"].as_array()?.iter().any(|asset| {
+            asset["state"] == "uploaded" && asset["name"].as_str().is_some_and(|name| name.starts_with(&prefix) && name.ends_with(suffix))
+        });
+        (available && version > installed).then(|| (version, tag, release["body"].as_str().unwrap_or_default()))
+    }).max_by(|a, b| a.0.cmp(&b.0)).map(|(_, tag, notes)| (tag, notes))
+}
+
+#[cfg(test)]
+mod desktop_update_tests {
+    use super::available_desktop_update;
+    use serde_json::json;
+
+    #[test]
+    fn picks_latest_stable_version_with_a_download_for_this_platform() {
+        let release = |version: &str, suffix: &str| json!({
+            "tag_name": format!("plus-v{version}"),
+            "assets": [{"state": "uploaded", "name": format!("GyroGrade-{version}-{suffix}")}]
+        });
+        let mut beta = release("2.0.0", "windows-x64.zip");
+        beta["prerelease"] = json!(true);
+        let releases = [release("1.0.1", "windows-x64.zip"), release("1.1.0", "mac-arm64.dmg"), beta, release("1.0.2", "r2-windows-x64.zip")];
+        assert_eq!(available_desktop_update(&releases, "1.0.0", "windows-x64.zip"), Some(("plus-v1.0.2", "")));
+        assert_eq!(available_desktop_update(&releases, "1.0.2", "mac-arm64.dmg"), Some(("plus-v1.1.0", "")));
+        assert_eq!(available_desktop_update(&releases, "1.0.2", "windows-x64.zip"), None);
+    }
+}
+
 impl Filesystem {
+    fn same_file(&self, first: QUrl, second: QUrl) -> bool {
+        util::same_file_url(&util::qurl_to_encoded(first), &util::qurl_to_encoded(second))
+    }
     fn exists_in_folder(&self, folder: QUrl, filename: QString) -> bool { filesystem::exists_in_folder(&util::qurl_to_encoded(folder), &filename.to_string()) }
     fn can_create_file(&self, folder: QUrl, filename: QString) -> bool { filesystem::can_create_file(&util::qurl_to_encoded(folder), &filename.to_string()) }
     fn exists(&self, url: QUrl) -> bool { filesystem::exists(&util::qurl_to_encoded(url)) }
@@ -2739,6 +2907,15 @@ impl Filesystem {
                 Err(e) => ::log::error!("Failed to move file to trash: {e:?}"),
             }
         }
+    }
+
+    fn list_lut_files(&self, folder: QUrl) -> QString {
+        let mut entries: Vec<_> = filesystem::list_folder(&util::qurl_to_encoded(folder))
+            .into_iter().filter(|(name, _)| name.to_ascii_lowercase().ends_with(".cube"))
+            .collect();
+        entries.sort_by(|a, b| human_sort::compare(&a.0, &b.0));
+        entries.truncate(512);
+        QString::from(serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into()))
     }
 
     fn get_next_file_url(&self, current_url: QUrl, index: i32) -> QUrl {

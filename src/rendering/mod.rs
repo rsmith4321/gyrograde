@@ -4,6 +4,17 @@
 mod ffmpeg_audio;
 mod ffmpeg_video;
 mod ffmpeg_video_converter;
+mod ffmpeg_encoder_color;
+mod export_lut;
+mod queued_color;
+mod queued_project;
+mod video_filter;
+mod output_names;
+#[cfg(feature = "ocio-runtime")]
+pub mod ocio_runtime;
+pub mod tone_curve;
+pub mod basic_grade;
+pub(crate) mod cube_lut;
 mod audio_resampler;
 pub mod ffmpeg_processor;
 pub mod ffmpeg_hw;
@@ -184,7 +195,7 @@ pub fn get_possible_encoders(codec: &str, use_gpu: bool) -> Vec<(&'static str, b
     encoders
 }
 
-pub fn render<F, F2>(stab: Arc<StabilizationManager>, progress: F, input_file: &gyroflow_core::InputFile, render_options: &RenderOptions, gpu_decoder_index: i32, trim_range_ind: Option<usize>, cancel_flag: Arc<AtomicBool>, pause_flag: Arc<AtomicBool>, encoder_initialized: F2) -> Result<(), FFmpegError>
+pub fn render<F, F2>(stab: Arc<StabilizationManager>, progress: F, input_file: &gyroflow_core::InputFile, render_options: &RenderOptions, gpu_decoder_index: i32, trim_range_ind: Option<usize>, cancel_flag: Arc<AtomicBool>, pause_flag: Arc<AtomicBool>, encoder_initialized: F2, raw_stdout: bool) -> Result<(), FFmpegError>
     where F: Fn((f64, usize, usize, bool, bool)) + Send + Sync + Clone,
           F2: Fn(String) + Send + Sync + Clone
 {
@@ -242,9 +253,11 @@ pub fn render<F, F2>(stab: Arc<StabilizationManager>, progress: F, input_file: &
         decoder_options.set("ndk_codec", "1");
     }
     let gpu_decoding = stab.gpu_decoding.load(std::sync::atomic::Ordering::SeqCst);
-    let mut proc = FfmpegProcessor::from_file(&input_file.url, gpu_decoding && gpu_decoder_index >= 0, gpu_decoder_index as usize, Some(decoder_options))?;
+    let mut proc = FfmpegProcessor::from_file(&input_file.url, gpu_decoding && gpu_decoder_index >= 0 && !raw_stdout, gpu_decoder_index as usize, Some(decoder_options))?;
+    proc.raw_stdout = raw_stdout;
 
-    let render_options_dict = render_options.get_encoder_options_dict();
+    let (render_options_dict, custom_filter) = video_filter::parse_encoder_options(&render_options.encoder_options)
+        .map_err(FFmpegError::VideoFilter)?;
     let hwaccel_device = render_options_dict.get("hwaccel_device");
 
     match render_options.audio_codec.as_ref() {
@@ -265,7 +278,11 @@ pub fn render<F, F2>(stab: Arc<StabilizationManager>, progress: F, input_file: &
 
     log::debug!("interpolation: {:?}", &interpolation);
     log::debug!("proc.gpu_device: {:?}", &proc.gpu_device);
-    let encoder = ffmpeg_hw::find_working_encoder(&get_possible_encoders(&render_options.codec, render_options.use_gpu), hwaccel_device);
+    let encoder = if raw_stdout {
+        ("rawvideo", false, None)
+    } else {
+        ffmpeg_hw::find_working_encoder(&get_possible_encoders(&render_options.codec, render_options.use_gpu), hwaccel_device)
+    };
     proc.video_codec = Some(encoder.0.to_owned());
     proc.video.gpu_encoding = encoder.1;
     proc.video.ffmpeg_interpolation = ffmpeg_interpolation.bits();
@@ -273,6 +290,14 @@ pub fn render<F, F2>(stab: Arc<StabilizationManager>, progress: F, input_file: &
     proc.video.encoder_params.options.set("threads", "auto");
     proc.video.encoder_params.metadata = render_options.get_metadata_dict();
     proc.video.processing_order = order;
+    proc.video.video_filter = custom_filter.map(video_filter::VideoFilter::new);
+    if !render_options.lut_url.is_empty() || render_options.gamma.0 != 1.0 || render_options.brightness != 0.0 || render_options.contrast != 0.0 || render_options.shadows != 0.0 || render_options.highlights != 0.0 || render_options.exposure != 0.0 || render_options.saturation != 0.0 || render_options.warmth != 0.0 || render_options.tint != 0.0 {
+        let bytes = if render_options.lut_url.is_empty() { None } else {
+            let mut file = gyroflow_core::filesystem::open_file(&render_options.lut_url, false, false).map_err(|e| FFmpegError::ExportLut(format!("Could not read the selected LUT: {e}")))?;
+            Some(cube_lut::CubeLut::read_bounded(file.get_file()).map_err(FFmpegError::ExportLut)?)
+        };
+        proc.video.export_lut = Some(export_lut::ExportLut::with_gamma(bytes.as_deref(), render_options.brightness, render_options.contrast, render_options.shadows, render_options.highlights, basic_grade::BasicGradeSettings { exposure: render_options.exposure, saturation: render_options.saturation, warmth: render_options.warmth, tint: render_options.tint }, render_options.gamma.0).map_err(FFmpegError::ExportLut)?);
+    }
     log::debug!("video_codec: {:?}, processing_order: {:?}", &proc.video_codec, proc.video.processing_order);
 
     if !render_options.pad_with_black && !render_options.preserve_other_tracks && !trim_ranges.is_empty() {
@@ -389,7 +414,7 @@ pub fn render<F, F2>(stab: Arc<StabilizationManager>, progress: F, input_file: &
 
     proc.preserve_other_tracks = render_options.preserve_other_tracks && !crate::util::is_insta360(&input_file.url);
 
-    for (key, value) in render_options_dict.iter() {
+    for (key, value) in render_options_dict.iter().filter(|_| !raw_stdout) {
         log::info!("Setting encoder option {}: {}", key, value);
         if key == "pix_fmt" {
             pixel_format = value.to_string();
@@ -687,7 +712,14 @@ pub fn render<F, F2>(stab: Arc<StabilizationManager>, progress: F, input_file: &
         Ok(())
     });
 
-    let mut filename = render_options.output_filename.clone();
+    let filename = output_names::for_trim(&render_options.output_filename, org_trim_ranges.len(), trim_range_ind);
+    let output_size = (output_width as u32, output_height as u32);
+    let bitrate = (render_options.bitrate > 0.0).then_some(render_options.bitrate);
+    if proc.raw_stdout {
+        proc.render("", "", output_size, bitrate, cancel_flag, pause_flag)?;
+        progress((1.0, render_frame_count, render_frame_count, true, false));
+        return Ok(());
+    }
     let folder = &render_options.output_folder;
     if cfg!(not(any(target_os = "android", target_os = "ios"))) && !gyroflow_core::filesystem::exists(folder) {
         let path = gyroflow_core::filesystem::url_to_path(folder);
@@ -695,35 +727,46 @@ pub fn render<F, F2>(stab: Arc<StabilizationManager>, progress: F, input_file: &
             let _ = std::fs::create_dir_all(path);
         }
     }
-    if org_trim_ranges.len() > 1 {
-        if let Some(ind) = trim_range_ind {
-            if let Some(pos) = filename.rfind('.') {
-                filename.insert_str(pos, &format!("-{:0>3}", ind + 1));
-            }
-        }
-    }
 
     let start_ms = proc.ranges_ms.first().and_then(|x| x.0);
-    let mut render_filename = filename.clone();
-    if cfg!(not(any(target_os = "android", target_os = "ios"))) && !is_sequence {
-        render_filename = format!("{filename}.tmp");
-    }
-    proc.render(folder, &render_filename, (output_width as u32, output_height as u32), if render_options.bitrate > 0.0 { Some(render_options.bitrate) } else { None }, cancel_flag, pause_flag)?;
-
-    drop(proc);
-
     let output_url = gyroflow_core::filesystem::get_file_url(folder, &filename, false);
-
-    if render_filename != filename {
-        let output_url_temp = gyroflow_core::filesystem::get_file_url(folder, &render_filename, false);
-        if let Err(e) = std::fs::rename(&gyroflow_core::filesystem::url_to_path(&output_url_temp), &gyroflow_core::filesystem::url_to_path(&output_url)) {
-            ::log::error!("Failed to rename file from {output_url_temp} to {output_url}: {e:?}");
+    let file_error = |error: std::io::Error| FFmpegError::CannotOpenOutputFile((filename.clone(), error.into()));
+    if is_sequence {
+        output_names::validate_image_name(&filename)
+            .map_err(|err| file_error(std::io::Error::new(std::io::ErrorKind::InvalidInput, err)))?;
+    }
+    // A failed or cancelled attempt owns only its own temporary output. Keep the
+    // muxer extension before ".tmp" so FFmpeg can select the same container.
+    let temporary = if cfg!(not(any(target_os = "android", target_os = "ios"))) && !is_sequence {
+        let folder_path = gyroflow_core::filesystem::url_to_path(folder);
+        let extension = std::path::Path::new(&filename).extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
         }
+        let file = builder.prefix(".gyrograde-").suffix(&format!(".{extension}.tmp"))
+            .tempfile_in(folder_path).map_err(file_error)?;
+        Some(file.into_temp_path())
+    } else {
+        None
+    };
+    let render_filename = temporary.as_ref().and_then(|path| path.file_name()).and_then(|name| name.to_str()).unwrap_or(&filename);
+    proc.render(folder, render_filename, output_size, bitrate, cancel_flag.clone(), pause_flag)?;
+    drop(proc);
+    if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) { return Err(FFmpegError::Cancelled); }
+    if let Some(path) = temporary {
+        let destination = gyroflow_core::filesystem::url_to_path(&output_url);
+        let published = if render_options.overwrite_existing_output {
+            path.persist(destination)
+        } else {
+            path.persist_noclobber(destination)
+        };
+        published.map_err(|error| file_error(error.error))?;
     }
 
-    let re = regex::Regex::new(r#"%[0-9]+d"#).unwrap();
-    if re.is_match(&filename) {
-        ::log::debug!("Removing {output_url}");
+    #[cfg(target_os = "android")]
+    if is_sequence && output_names::is_sequence(&filename) {
         let _ = gyroflow_core::filesystem::remove_file(&output_url);
     }
     if trim_range_ind.is_none() || trim_range_ind == Some(org_trim_ranges.len() - 1) {

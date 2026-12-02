@@ -1,3 +1,85 @@
+## GyroGrade: Gyroflow stabilization with LUTs and color grading
+
+[GyroGrade website](https://gyrograde.com/) · [Downloads for Mac and Windows](https://github.com/rsmith4321/gyrograde/releases/latest)
+
+GyroGrade is Ryan Smith's app based on [Gyroflow](https://github.com/gyroflow/gyroflow).
+It was called Gyroflow Plus until version 1.0.1. It is not affiliated with or endorsed by the Gyroflow project.
+It keeps Gyroflow's existing stabilization workflow and adds user-selected `.cube`
+LUT preview and export, pre-LUT luma gamma, and controls for exposure, temperature,
+tint, brightness, contrast, highlights, shadows and saturation. The controls are in a separate **Color settings** section.
+One **LUT** dropdown combines the active file, up to eight recent selections
+remembered across restarts, and files in your chosen folder. Selecting another
+LUT replaces the active conversion. **Find & organize LUTs** provides folder
+management and remembered camera/profile choices with links to official DJI,
+GoPro and Insta360 downloads; manufacturer files are not bundled.
+See [LUT library usage](docs/LUT-LIBRARY.md). Source footage and embedded motion data are preserved.
+
+### Changes in 1.1.1
+
+- Fixed intermittent tearing during threaded exports. FFmpeg can finish reading each frame while GyroGrade prepares the next one.
+- Windows exports now fall back to CPU promptly when the machine has no usable GPU compute driver.
+
+### Changes in 1.1.0
+
+- Adjust **Luma gamma** before the LUT in Color settings, or use `--gamma 1.5` on the command line. Existing projects open at neutral gamma.
+- Apply a supported FFmpeg video filter chain during the stabilized export, including `eq` followed by `lut3d`, in a single encode. See the [color and filter guide](docs/EXPORT-LUT.md).
+- Stream stabilized planar YUV frames to stdout, or supply raw frames on stdin with external motion data. See the [raw YUV guide](docs/RAW-YUV.md).
+- Render jobs report publication failures and protect previous output on cancellation. Input footage is protected even with overwrite enabled. Separate trim and image-sequence exports check their numbered destinations. Projects distinguish identically named clips in different folders. Saved queue jobs retain their own trims, output settings and color grade.
+- CPU export remains available when GPU preview fails. Moving a keyframe preserves neighboring points, and Matroska clips can use their track or container duration.
+
+GyroGrade combines **Gyroflow stabilization with LUTs and simple color
+correction** to help you finish drone and action-camera clips in one place.
+The optional `ocio-runtime` build integrates pinned official
+[OpenColorIO](https://opencolorio.org/) **2.4.2** for both CPU export and generated
+GPU preview. GyroGrade applies luma gamma before OpenColorIO evaluates the
+selected LUT and the remaining grading operations. The integration connects the
+processor to Gyroflow's preview, stabilization and encoding. For faster CPU
+export, Highlights/Shadows use a sampled curve generated and evaluated by
+OpenColorIO. A general OCIO configuration/color-space workflow is not included.
+
+The Mac and Windows releases use this runtime. Enable `ocio-runtime` when building
+from source to match the release. Cargo selects the earlier lightweight color
+implementation by default. The app includes the OpenColorIO license and notices.
+See the [implementation and library integration notes](docs/OPENCOLORIO-INTEGRATION.md)
+and the processing order, native Mac acceptance and measured limits in the
+[basic grading report](docs/BASIC-GRADING-PLAN.md).
+
+Edits are nondestructive: original recordings and embedded motion data are
+untouched, while projects retain the selected LUT and adjustment values for
+later refinement. Export creates a new video. DJI O4 Pro D-Log M is 10-bit log
+video, not camera RAW; this does not provide Lightroom-style RAW recovery.
+Luma gamma precedes the LUT. The other adjustments follow it and use a bounded video curve, so a LUT or
+processing clamp may discard values within the working image even though the
+original file remains available. Do not claim unclipped RAW/HDR processing or
+recovery of detail that was never recorded.
+
+The latest upstream stable release is [v1.6.3, published September 4, 2025](https://github.com/gyroflow/gyroflow/releases/tag/v1.6.3).
+As of October 7, 2026, that is over a year without a new stable release; upstream
+development is still active. I made this fork so I could use the LUT feature now.
+The feature has also been submitted upstream in [PR #1249](https://github.com/gyroflow/gyroflow/pull/1249).
+
+See [tone prototype and measured limits](docs/COLOR-TONE-PROTOTYPE.md),
+[independent application and distribution foundation](docs/PLUS-DISTRIBUTION.md),
+[LUT usage and supported formats](docs/EXPORT-LUT.md),
+[build instructions](https://docs.gyroflow.xyz/app/technical-details/building-from-source),
+and [Windows testing and build notes](docs/WINDOWS-LUT-TESTING.md).
+Use the GyroGrade downloads at the top of this page for the community fork.
+The links below belong to the upstream Gyroflow project.
+
+### Related workflows
+
+These are my companion projects for importing footage and sharing finished work:
+
+- [Easy Eject](https://github.com/rsmith4321/Ejector): import and organize camera
+  media, then open the imported footage in Gyroflow for stabilization and color.
+- [ShootCal](https://shootcal.com/): share finished videos through ShootCal Galleries.
+
+A typical workflow is **Easy Eject import → Gyroflow stabilize and apply LUT →
+ShootCal sharing**. Select the LUT that matches your recording profile and avoid
+applying the same conversion again to an already color-corrected export.
+
+---
+
 <p align="center">
   <h1 align="center">
     <a href="https://github.com/gyroflow/gyroflow#gh-light-mode-only">

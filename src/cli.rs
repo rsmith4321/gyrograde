@@ -7,7 +7,9 @@ use gyroflow_core::*;
 use std::sync::Arc;
 use std::time::Instant;
 use qmetaobject::QString;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::process::ExitCode;
+use crate::cli_raw::{RawVideoSpec, stage_stdin};
 use std::collections::HashMap;
 use crate::rendering;
 use crate::rendering::render_queue::*;
@@ -23,8 +25,21 @@ cpp! {{
     #include <QFileInfo>
     #include <QDateTime>
     #include <QMap>
+    #ifdef Q_OS_WIN
+    #include <io.h>
+    #else
+    #include <unistd.h>
+    #endif
 
     QCoreApplication *globalApp = nullptr;
+
+    static bool redirect_process_stdout() {
+    #ifdef Q_OS_WIN
+        return _dup2(2, 1) == 0;
+    #else
+        return dup2(STDERR_FILENO, STDOUT_FILENO) >= 0;
+    #endif
+    }
 }}
 macro_rules! connect {
     ($obj_ptr:ident, $obj_borrowed:ident, $signal:ident, $cb:expr) => {
@@ -32,8 +47,8 @@ macro_rules! connect {
     };
 }
 
-/** Gyroflow v1.6.3
-Video stabilization using gyroscope data
+/** GyroGrade, based on Gyroflow
+Video stabilization using gyroscope data, with LUTs and color correction
 */
 #[derive(FromArgs)]
 struct Opts {
@@ -56,6 +71,10 @@ struct Opts {
     /// output parameters, eg. "{{ 'codec': 'H.265/HEVC', 'bitrate': 150, 'use_gpu': true, 'audio': true }}"
     #[argh(option, short = 'p')]
     out_params: Option<String>,
+
+    /// pre-LUT luma gamma, between 0.1 and 3.0, with 1.0 neutral
+    #[argh(option)]
+    gamma: Option<f64>,
 
     /// default output suffix, eg. "_stabilized"
     #[argh(option, short = 't')]
@@ -121,6 +140,14 @@ struct Opts {
     #[argh(switch)]
     no_gpu_decoding: bool,
 
+    /// read packed planar YUV from stdin. Format: WIDTHxHEIGHT,FPS,PIX_FMT
+    #[argh(option)]
+    raw_stdin: Option<RawVideoSpec>,
+
+    /// stream packed planar YUV to stdout. Format: WIDTHxHEIGHT,FPS,PIX_FMT
+    #[argh(option)]
+    raw_stdout: Option<RawVideoSpec>,
+
     /// print app version
     #[argh(switch)]
     version: bool,
@@ -139,14 +166,106 @@ pub fn will_run_in_console() -> bool {
     false
 }
 
-pub fn run(open_file: &mut String, open_preset: &mut String) -> bool {
+static RAW_STDOUT: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+pub fn isolate_raw_stdout() -> std::io::Result<()> {
+    if !has_raw_option("--raw-stdout") {
+        return Ok(());
+    }
+
+    // Preserve the caller's binary stream before native libraries initialize.
+    // MDK writes its startup banner directly to the process's standard output.
+    #[cfg(unix)]
+    let writer = {
+        use std::os::fd::AsFd;
+        std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?)
+    };
+
+    #[cfg(windows)]
+    let writer = {
+        use std::os::windows::io::AsHandle;
+        std::fs::File::from(std::io::stdout().as_handle().try_clone_to_owned()?)
+    };
+
+    if !cpp!(unsafe [] -> bool as "bool" { return redirect_process_stdout(); }) {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(windows)]
+    unsafe {
+        // Update both C stdio and the Win32 handle used by Rust and native APIs.
+        use windows::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+        let stderr = GetStdHandle(STD_ERROR_HANDLE).map_err(std::io::Error::other)?;
+        SetStdHandle(STD_OUTPUT_HANDLE, stderr).map_err(std::io::Error::other)?;
+    }
+
+    *RAW_STDOUT.lock().unwrap() = Some(writer);
+    Ok(())
+}
+
+pub(crate) fn take_raw_stdout() -> std::io::Result<std::fs::File> {
+    RAW_STDOUT.lock().unwrap().take()
+        .ok_or_else(|| std::io::Error::other("Raw stdout is unavailable"))
+}
+
+fn has_raw_option(option: &str) -> bool {
+    std::env::args_os().skip(1).take_while(|arg| arg != "--").any(|arg| {
+        arg == option || arg.to_str().and_then(|arg| arg.strip_prefix(option))
+            .is_some_and(|value| value.starts_with('='))
+    })
+}
+
+pub fn uses_raw_io() -> bool {
+    has_raw_option("--raw-stdin") || has_raw_option("--raw-stdout")
+}
+
+fn parse_json_object(value: &str) -> Result<serde_json::Value, String> {
+    let parsed: serde_json::Value = serde_json::from_str(value)
+        .or_else(|_| serde_json::from_str(&value.replace('\'', "\"")))
+        .map_err(|e| e.to_string())?;
+    if !parsed.is_object() {
+        return Err("Expected a JSON object".into());
+    }
+    Ok(parsed)
+}
+
+fn command_failed(error: impl std::fmt::Display) -> Option<ExitCode> {
+    log::error!("{error}");
+    Some(ExitCode::FAILURE)
+}
+
+fn progress_message(to_stderr: bool, message: std::fmt::Arguments<'_>) {
+    if to_stderr {
+        eprintln!("{message}");
+    } else {
+        println!("{message}");
+    }
+}
+
+pub fn run(open_file: &mut String, open_preset: &mut String) -> Option<ExitCode> {
     if std::env::args().len() > 1 {
         let opts: Opts = argh::from_env();
-
-        if opts.version {
-            println!("Gyroflow v{}", crate::util::get_version());
-            return true;
+        if opts.gamma.is_some_and(|gamma| !(0.1..=3.0).contains(&gamma)) {
+            return command_failed("Luma gamma must be between 0.1 and 3.0.");
         }
+
+        let raw_mode = opts.raw_stdin.is_some() || opts.raw_stdout.is_some();
+        if raw_mode && (opts.watch.is_some() || opts.open.is_some() || opts.export_project != 0 ||
+            opts.export_metadata.is_some() || opts.export_stmap.is_some() || opts.when_done != 0 ||
+            opts.parallel_renders != 1 || opts.version) {
+            return command_failed("Raw video I/O requires one render job. It cannot watch a folder, run another command, or perform a shutdown action.");
+        }
+        if opts.version {
+            println!("GyroGrade v{}", crate::util::get_version());
+            return Some(ExitCode::SUCCESS);
+        }
+
+        let draw_target = || if raw_mode {
+            indicatif::ProgressDrawTarget::stderr()
+        } else {
+            indicatif::ProgressDrawTarget::stdout()
+        };
+        let command_error = Cell::new(false);
+        let rendered = Cell::new(false);
 
         let absolute_paths: Vec<String> = opts.input.iter().map(|file| {
             let path = std::path::PathBuf::from(file);
@@ -157,10 +276,15 @@ pub fn run(open_file: &mut String, open_preset: &mut String) -> bool {
             }
         }).collect();
 
-        let (videos, mut lens_profiles, mut presets) = detect_types(&absolute_paths);
+        let (mut videos, mut lens_profiles, mut presets) = detect_types(&absolute_paths);
         if let Some(mut preset) = opts.preset {
             if !preset.is_empty() {
-                if preset.starts_with('{') { preset = preset.replace('\'', "\""); }
+                if preset.starts_with('{') {
+                    match parse_json_object(&preset) {
+                        Ok(value) => preset = value.to_string(),
+                        Err(e) => return command_failed(format!("Invalid preset JSON: {e}")),
+                    }
+                }
                 *open_preset = if preset.starts_with('{') {
                     preset.clone()
                 } else {
@@ -178,26 +302,48 @@ pub fn run(open_file: &mut String, open_preset: &mut String) -> bool {
                 } else {
                     open
                 };
-                return false;
+                return None;
             }
         }
 
+        if opts.raw_stdin.is_some() {
+            if !videos.is_empty() || lens_profiles.len() != 1 {
+                return command_failed("--raw-stdin requires one positional lens profile JSON and no input video or project.");
+            }
+            if opts.gyro_file.as_deref().is_none_or(|path| !std::path::Path::new(path).is_file()) {
+                return command_failed("--raw-stdin requires an existing external motion log with --gyro-file.");
+            }
+        } else if opts.raw_stdout.is_some() && videos.len() != 1 {
+            return command_failed("--raw-stdout requires one input video or project.");
+        }
         for file in videos.iter().chain(lens_profiles.iter()) {
             if !std::path::Path::new(&file).exists() {
-                log::error!("File {} doesn't exist.", file);
-                return true;
+                return command_failed(format!("File {file} doesn't exist."));
             }
         }
+        // Keep the spool alive until the queue and its worker finish.
+        let _raw_input = if let Some(spec) = opts.raw_stdin.as_ref() {
+            let directory = match tempfile::tempdir() {
+                Ok(directory) => directory,
+                Err(e) => return command_failed(format!("Could not create temporary storage for raw stdin: {e}")),
+            };
+            let path = directory.path().join("stdin.y4m");
+            if let Err(e) = stage_stdin(spec, &path) {
+                return command_failed(format!("Could not read raw stdin: {e}"));
+            }
+            videos.push(path.to_string_lossy().into_owned());
+            Some(directory)
+        } else {
+            None
+        };
         let mut watching = opts.watch.as_ref().map(|x| !x.is_empty()).unwrap_or_default();
 
         if !watching {
             if lens_profiles.len() > 1 {
-                log::error!("More than one lens profile!");
-                return true;
+                return command_failed("More than one lens profile.");
             }
             if videos.is_empty() {
-                log::error!("No videos provided!");
-                return true;
+                return command_failed("No videos provided.");
             }
 
             log::info!("Videos: {:?}", videos);
@@ -231,6 +377,8 @@ pub fn run(open_file: &mut String, open_preset: &mut String) -> bool {
         stab.lens_profile_db.write().load_all();
 
         let mut queue = RenderQueue::new(stab.clone());
+        queue.cli_gamma = opts.gamma.map(LumaGamma);
+        queue.raw_stdout = opts.raw_stdout.is_some();
 
         rendering::init_log();
         if let Some((name, _list_name)) = gyroflow_core::gpu::initialize_contexts() {
@@ -251,15 +399,41 @@ pub fn run(open_file: &mut String, open_preset: &mut String) -> bool {
         }
 
 
-        if let Some(mut outp) = opts.out_params {
-            outp = outp.replace('\'', "\"");
-            gyroflow_core::util::merge_json(additional_data.get_mut("output").unwrap(), &serde_json::from_str(&outp).expect("Invalid json"));
+        if opts.raw_stdin.is_some() {
+            let directory = match std::env::current_dir() {
+                Ok(directory) => directory,
+                Err(e) => return command_failed(format!("Could not determine the output folder: {e}")),
+            };
+            additional_data["output"]["output_folder"] = path_to_url(&directory.to_string_lossy()).into();
         }
-        if let Some(mut x) = opts.sync_params {
-            x = x.replace('\'', "\"");
-            gyroflow_core::util::merge_json(additional_data.get_mut("synchronization").unwrap(), &serde_json::from_str(&x).expect("Invalid json"));
+
+        let explicit_output = if let Some(outp) = opts.out_params {
+            let value = match parse_json_object(&outp) {
+                Ok(value) => value,
+                Err(e) => return command_failed(format!("Invalid output settings JSON: {e}")),
+            };
+            gyroflow_core::util::merge_json(additional_data.get_mut("output").unwrap(), &value);
+            // The queue reapplies project/preset output settings. Raw export must
+            // honor an explicit CLI filter or grade for project input, too.
+            if raw_mode {
+                Some(value)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(x) = opts.sync_params {
+            let value = match parse_json_object(&x) {
+                Ok(value) => value,
+                Err(e) => return command_failed(format!("Invalid sync settings JSON: {e}")),
+            };
+            gyroflow_core::util::merge_json(additional_data.get_mut("synchronization").unwrap(), &value);
         } else if let Some(preset) = presets.first() {
-            let content = if preset.starts_with('{') { preset.clone() } else { std::fs::read_to_string(preset).expect("Reading preset file") };
+            let content = if preset.starts_with('{') { preset.clone() } else { match std::fs::read_to_string(preset) {
+                Ok(content) => content,
+                Err(e) => return command_failed(format!("Could not read preset {preset}: {e}")),
+            } };
             if let Ok(parsed_preset) = serde_json::from_str::<serde_json::Value>(&content) {
                 if let Some(sync) = parsed_preset.get("synchronization") {
                     gyroflow_core::util::merge_json(additional_data.get_mut("synchronization").unwrap(), sync);
@@ -338,8 +512,7 @@ pub fn run(open_file: &mut String, open_preset: &mut String) -> bool {
                 }
             }) {
                 // Nothing is being watched and nothing was queued, so the event loop would just hang forever
-                log::error!("{}", e);
-                return true;
+                return command_failed(e);
             }
             watching = true;
         }
@@ -350,31 +523,29 @@ pub fn run(open_file: &mut String, open_preset: &mut String) -> bool {
                 let queue = &mut *queue.as_ptr();
                 // log::info!("Status: {}", q.status.to_string());
 
-                if !watching && queue.status.to_string() == "stopped" && queue.get_pending_count() == 0 && queue.get_active_render_count() == 0 {
+                if !watching && queue.status.to_string() == "stopped" && queue.get_pending_count() == 0 && queue.get_active_render_count() == 0 && queue.jobs_added.is_empty() {
                     cpp!(unsafe [] { qApp->quit(); });
                 }
             });
-            connect!(queue_ptr, q, render_progress, |job_id: &u32, _progress: &f64, current_frame: &usize, total_frames: &usize, _finished: &bool, _start_time: &f64, _is_conversion: &bool| {
-                let pb = pbs.get(job_id).unwrap();
+            connect!(queue_ptr, q, render_progress, |job_id: &u32, _progress: &f64, current_frame: &usize, total_frames: &usize, finished: &bool, _start_time: &f64, _is_conversion: &bool| {
+                let Some(pb) = pbs.get(job_id) else { return; };
                 let queue = &mut *queue.as_ptr();
                 let qi = queue.queue.borrow();
-                if *current_frame >= *total_frames {
-                    let mut ok = true;
-                    for item in qi.iter() {
-                        if item.job_id == *job_id {
-                            ok = item.error_string.is_empty();
-                            break;
-                        }
-                    }
+                // Frame totals may be estimates; only the queue completion
+                // signal establishes that rendering has finished.
+                if *finished {
+                    let ok = qi.iter().any(|item| item.job_id == *job_id && item.get_status() == &JobStatus::Finished);
                     if ok {
+                        rendered.set(true);
                         pb.set_message(format!("\x1B[1;32m{}\x1B[0m", pb.message())); // Green
                         if opts.stdout_progress {
-                            println!("[{:08x}] Rendering completed: {}", job_id, pb.message());
+                            progress_message(raw_mode, format_args!("[{:08x}] Rendering completed: {}", job_id, pb.message()));
                         }
                     } else {
+                        command_error.set(true);
                         pb.set_message(format!("\x1B[1;31m{}\x1B[0m", pb.message())); // Red
                         if opts.stdout_progress {
-                            println!("[{:08x}] Rendering failed: {}", job_id, pb.message());
+                            progress_message(raw_mode, format_args!("[{:08x}] Rendering failed: {}", job_id, pb.message()));
                         }
                     }
                     m.set_draw_target(indicatif::ProgressDrawTarget::hidden());
@@ -395,13 +566,13 @@ pub fn run(open_file: &mut String, open_preset: &mut String) -> bool {
                             pb2.set_length(item.total_frames);
                         }
                     }
-                    m.set_draw_target(indicatif::ProgressDrawTarget::stdout());
+                    m.set_draw_target(draw_target());
                 }
 
                 if opts.stdout_progress && *current_frame > 0 && *total_frames > 0 {
-                    let pb = pbs.get(job_id).unwrap();
+                    let Some(pb) = pbs.get(job_id) else { return; };
                     let eta = pb.eta();
-                    println!("[{:08x}] Rendering progress: {}/{} frames ({:.1}%) ETA {:.1}s", job_id, current_frame, total_frames, (*current_frame as f64 / *total_frames as f64) * 100.0, eta.as_secs_f64());
+                    progress_message(raw_mode, format_args!("[{:08x}] Rendering progress: {}/{} frames ({:.1}%) ETA {:.1}s", job_id, current_frame, total_frames, (*current_frame as f64 / *total_frames as f64) * 100.0, eta.as_secs_f64()));
                 }
 
                 pb.set_length(*total_frames as u64);
@@ -423,33 +594,35 @@ pub fn run(open_file: &mut String, open_preset: &mut String) -> bool {
                 if *progress == 1.0 && !m.is_hidden() && !any_other_in_progress {
                     m.set_draw_target(indicatif::ProgressDrawTarget::hidden());
                     if opts.stdout_progress {
-                        println!("[{:08x}] Synchronization completed", job_id);
+                        progress_message(raw_mode, format_args!("[{:08x}] Synchronization completed", job_id));
                     }
                 } else if *progress > 0.01 && *progress < 1.0 && m.is_hidden() {
                     pbh.set_message("Synchronizing:");
-                    m.set_draw_target(indicatif::ProgressDrawTarget::stdout());
+                    m.set_draw_target(draw_target());
                 }
 
                 if opts.stdout_progress && *progress > 0.01 && *progress < 1.0 {
-                    println!("[{:08x}] Synchronization progress: {:.1}%", job_id, progress * 100.0);
+                    progress_message(raw_mode, format_args!("[{:08x}] Synchronization progress: {:.1}%", job_id, progress * 100.0));
                 }
 
-                let pb = pbs.get(job_id).unwrap();
+                let Some(pb) = pbs.get(job_id) else { return; };
                 if *progress < 0.999 {
                     pb.set_length(100);
                     pb.set_position((*progress * 100.0).round() as u64);
                 }
             });
             connect!(queue_ptr, q, convert_format, |job_id: &u32, format: &QString, supported: &QString, _candidate: &QString| {
+                command_error.set(true);
                 log::error!("[{:08x}] Pixel format {} is not supported. Supported are: {}", job_id, format.to_string(), supported.to_string());
             });
             connect!(queue_ptr, q, error, |job_id: &u32, text: &QString, arg: &QString, _callback: &QString| {
                 if opts.overwrite && text.to_string().starts_with("file_exists:") {
                     let queue = &mut *queue.as_ptr();
-                    queue.reset_job(*job_id);
+                    queue.approve_overwrite(*job_id);
                     log::warn!("[{:08x}] File exists, overwriting: {}", job_id, text.to_string().strip_prefix("file_exists:").unwrap());
                     return;
                 }
+                command_error.set(true);
                 log::error!("[{:08x}] Error: {}", job_id, text.to_string().replace("%1", &arg.to_string()));
             });
             connect!(queue_ptr, q, added, |job_id: &u32| {
@@ -481,8 +654,14 @@ pub fn run(open_file: &mut String, open_preset: &mut String) -> bool {
                     if let Some(file) = lens_profiles.first() {
                         // Apply lens profile
                         log::info!("Loading lens profile {}", file);
-                        stab.load_lens_profile(file).expect("Loading lens profile");
-                        stab.recompute_blocking();
+                        if let Err(e) = stab.load_lens_profile(file) {
+                            let message = format!("Could not load lens profile {file}: {e}");
+                            log::error!("{message}");
+                            command_error.set(true);
+                            queue.set_error_string(*job_id, QString::from(message));
+                        } else {
+                            stab.recompute_blocking();
+                        }
                     }
 
                     let fname = queue.get_job_output_filename(*job_id).to_string();
@@ -496,7 +675,7 @@ pub fn run(open_file: &mut String, open_preset: &mut String) -> bool {
                 if queue.jobs_added.is_empty() {
                     // All jobs added and completed processing
 
-                    if !by_preset {
+                    if !by_preset && queue.get_pending_count() > 0 {
                         // Apply presets
                         for preset in &presets {
                             log::info!("Applying preset {}", preset);
@@ -515,6 +694,13 @@ pub fn run(open_file: &mut String, open_preset: &mut String) -> bool {
                     }
 
                     if !applying_preset {
+                        if raw_mode && !command_error.get() && queue.get_pending_count() > 0 {
+                            if let Err(message) = queue.configure_raw_io(*job_id, opts.raw_stdin.is_some(), opts.raw_stdout.as_ref(), explicit_output.as_ref()) {
+                                log::error!("{message}");
+                                command_error.set(true);
+                                queue.set_error_string(*job_id, QString::from(message));
+                            }
+                        }
                         qmetaobject::single_shot(std::time::Duration::from_millis(500), move || {
                             queue.start(); // Start the rendering queue
                         });
@@ -538,8 +724,7 @@ pub fn run(open_file: &mut String, open_preset: &mut String) -> bool {
             }
             if queue.jobs_added.is_empty() {
                 // Nothing was queued, so `processing_done` will never fire, the queue would never start and the event loop would hang forever
-                log::error!("None of the input files could be added to the render queue.");
-                return true;
+                return command_failed("None of the input files could be added to the render queue.");
             }
         }
 
@@ -553,10 +738,14 @@ pub fn run(open_file: &mut String, open_preset: &mut String) -> bool {
 
         log::info!("Done in {:.3}s", time.elapsed().as_millis() as f64 / 1000.0);
 
-        return true;
+        return Some(if command_error.get() || !rendered.get() {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        });
     }
 
-    false
+    None
 }
 
 fn detect_types(all_files: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) { // -> Videos/projects, lens profiles, presets

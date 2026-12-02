@@ -42,6 +42,7 @@ pub struct FfmpegProcessor<'a> {
     pub decoder_fps: f64,
 
     pub preserve_other_tracks: bool,
+    pub raw_stdout: bool,
 
     #[cfg(target_os = "android")]
     pub android_handles: Option<AndroidHWHandles>,
@@ -59,8 +60,22 @@ pub enum Status {
     Finish
 }
 
+/// A codec receive call stops normally when it needs more input or is drained.
+pub(super) fn received(result: Result<(), Error>) -> Result<bool, Error> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(Error::Eof) => Ok(false),
+        Err(Error::Other { errno }) if errno == ffmpeg_next::error::EAGAIN => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 #[derive(Debug)]
 pub enum FFmpegError {
+    Cancelled,
+    ExportLut(String),
+    VideoFilter(String),
+    RawOutputTiming(String),
     EncoderNotFound,
     DecoderNotFound,
     NoSupportedFormats,
@@ -86,6 +101,10 @@ pub enum FFmpegError {
 impl std::fmt::Display for FFmpegError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
+            FFmpegError::Cancelled => write!(f, "Rendering cancelled"),
+            FFmpegError::ExportLut(e) => write!(f, "Could not apply the selected export LUT: {e}"),
+            FFmpegError::VideoFilter(e) => write!(f, "Could not apply custom video filters: {e}"),
+            FFmpegError::RawOutputTiming(e) => f.write_str(e),
             FFmpegError::EncoderNotFound             => write!(f, "Encoder not found"),
             FFmpegError::DecoderNotFound             => write!(f, "Decoder not found"),
             FFmpegError::NoSupportedFormats          => write!(f, "No supported formats"),
@@ -209,6 +228,7 @@ impl<'a> FfmpegProcessor<'a> {
             gpu_decoding,
             gpu_device: if !gpu_decoding { None } else { Some(hw_backend) },
             video_codec: None,
+            raw_stdout: false,
 
             audio_codec: codec::Id::AAC,
 
@@ -243,7 +263,11 @@ impl<'a> FfmpegProcessor<'a> {
 
     pub fn render(&mut self, output_folder: &str, output_filename: &str, output_size: (u32, u32), bitrate: Option<f64>, cancel_flag: Arc<AtomicBool>, pause_flag: Arc<AtomicBool>) -> Result<(), FFmpegError> {
         let output_url = filesystem::get_file_url(output_folder, output_filename, true);
-        let mut file = FfmpegPathWrapper::new(&output_url, true).map_err(|e| FFmpegError::CannotOpenOutputFile((output_url.to_string(), e)))?;
+        let file = if self.raw_stdout {
+            None
+        } else {
+            Some(FfmpegPathWrapper::new(&output_url, true).map_err(|e| FFmpegError::CannotOpenOutputFile((output_url.to_string(), e)))?)
+        };
 
         let mut stream_mapping: Vec<isize> = vec![0; self.input_context.nb_streams() as _];
         let mut ist_time_bases = vec![Rational(0, 0); self.input_context.nb_streams() as _];
@@ -270,16 +294,25 @@ impl<'a> FfmpegProcessor<'a> {
 
         let mut output_options = Dictionary::new();
         let mut output_format = if let Some(pos) = output_filename.rfind('.') { &output_filename[pos+1..] } else { "mp4" }.to_ascii_lowercase();
-        if file.path.starts_with("fd:") {
-            output_options.set("fd", &file.path[3..]);
-            file.path = "fd:".into();
-        }
-        if output_format == "mkv" { output_format = String::from("matroska"); }
-
-        let mut octx = if output_format == "exr" || output_format == "png" {
-            format::output_with(&file.path, output_options)
+        let mut octx = if let Some(file) = file.as_ref() {
+            let mut path = file.path.as_str();
+            if let Some(fd) = path.strip_prefix("fd:") {
+                output_options.set("fd", fd);
+                path = "fd:";
+            }
+            if output_format == "mkv" { output_format = String::from("matroska"); }
+            if (output_format == "exr" || output_format == "png") && path != "fd:" {
+                open_image_output(path, output_filename)
+            } else if output_format == "exr" || output_format == "png" {
+                format::output_with(path, output_options)
+            } else {
+                format::output_as_with(path, &output_format, output_options)
+            }
         } else {
-            format::output_as_with(&file.path, &output_format, output_options)
+            let stdout = crate::cli::take_raw_stdout()
+                .map_err(|e| FFmpegError::CannotOpenOutputFile(("stdout".into(), e.into())))?;
+            let stream = format::context::StreamIo::from_write(stdout)?;
+            format::output_to_stream(stream, None, Some("rawvideo"))
         }?;
 
         // Copy metadata
@@ -316,13 +349,23 @@ impl<'a> FfmpegProcessor<'a> {
                 let codec = encoder::find_by_name(self.video_codec.as_ref().ok_or(Error::EncoderNotFound)?).ok_or(Error::EncoderNotFound)?;
                 unsafe {
                     if !codec.as_ptr().is_null() {
-                        self.video.codec_supported_formats = super::ffmpeg_hw::codec_pix_formats(std::ptr::null(), codec.as_ptr());
+                        self.video.codec_supported_formats = if self.raw_stdout {
+                            // The rawvideo codec has no fixed list. Match the validated pipe format exactly.
+                            self.video.encoder_params.pixel_format.into_iter().collect()
+                        } else {
+                            super::ffmpeg_hw::codec_pix_formats(std::ptr::null(), codec.as_ptr())
+                        };
                         log::debug!("Codec formats: {:?}", self.video.codec_supported_formats);
                     }
                 }
                 let mut out_stream = octx.add_stream(codec)?;
                 self.video.encoder_params.codec = Some(codec);
 
+                if self.raw_stdout {
+                    self.video.raw_cadence = Some(crate::cli_raw::RawFrameCadence::new(
+                        stream.rate().into(), stream.avg_frame_rate().into(), stream.frames(), stream.time_base().into(),
+                    ).map_err(FFmpegError::RawOutputTiming)?);
+                }
                 self.video.encoder_params.frame_rate = Some(stream.avg_frame_rate());
                 self.video.encoder_params.time_base = Some(stream.rate().invert());
 
@@ -377,10 +420,10 @@ impl<'a> FfmpegProcessor<'a> {
         // let mut copied_stream_first_pts = None;
         // let mut copied_stream_first_dts = None;
 
-        let process_stream = |atranscoders: &mut HashMap<usize, AudioTranscoder>, octx: &mut format::context::Output, stream: Stream, mut packet: ffmpeg_next::Packet, start_ms: Option<f64>, end_ms: Option<f64>, ist_index: usize, ost_index: isize, ost_time_base: Rational, frame_ts: &mut FrameTimestamps| -> Result<bool, Error> {
+        let process_stream = |atranscoders: &mut HashMap<usize, AudioTranscoder>, octx: &mut format::context::Output, input_time_base: Rational, mut packet: ffmpeg_next::Packet, start_ms: Option<f64>, end_ms: Option<f64>, ist_index: usize, ost_index: isize, ost_time_base: Rational, frame_ts: &mut FrameTimestamps| -> Result<bool, Error> {
             match atranscoders.get_mut(&ist_index) {
                 Some(atranscoder) => {
-                    packet.rescale_ts(stream.time_base(), atranscoder.decoder.time_base());
+                    packet.rescale_ts(input_time_base, atranscoder.decoder.time_base());
                     atranscoder.decoder.send_packet(&packet)?;
                     let status = atranscoder.receive_and_process_decoded_frames(octx, ost_time_base, start_ms, end_ms, frame_ts)?;
                     if status == Status::Finish {
@@ -406,16 +449,21 @@ impl<'a> FfmpegProcessor<'a> {
             Ok(false)
         };
 
-        let mut any_encoded = false;
-
         loop {
-            let mut pending_packets: Vec<(Stream, ffmpeg_next::Packet, usize, isize)> = Vec::new();
+            let mut pending_packets: Vec<(Rational, ffmpeg_next::Packet, usize, isize)> = Vec::new();
 
             let mut encoding_video = true;
             let mut encoding_audio = self.audio_codec != codec::Id::None;
 
-            for (stream, mut packet) in self.input_context.packets() {
-                let ist_index = stream.index();
+            loop {
+                let mut packet = ffmpeg_next::Packet::empty();
+                match packet.read(&mut self.input_context) {
+                    Ok(()) => (),
+                    Err(Error::Eof) => break,
+                    Err(e) => return Err(e.into()),
+                }
+                let ist_index = packet.stream();
+                let input_time_base = self.input_context.stream(ist_index).ok_or(Error::StreamNotFound)?.time_base();
                 let ost_index = stream_mapping[ist_index];
                 if ost_index < 0 {
                     continue;
@@ -425,51 +473,41 @@ impl<'a> FfmpegProcessor<'a> {
                     if encoding_video {
                         {
                             let decoder = self.video.decoder.as_mut().ok_or(Error::DecoderNotFound)?;
-                            packet.rescale_ts(stream.time_base(), (1, 1000000)); // rescale to microseconds
+                            packet.rescale_ts(input_time_base, (1, 1000000)); // rescale to microseconds
                             if let Err(err) = decoder.send_packet(&packet) {
                                 if self.gpu_decoding && FFMPEG_LOG.read().contains("failed to decode picture") {
                                     return Err(FFmpegError::GPUDecodingFailed);
                                 }
-                                if !any_encoded {
-                                    return Err(err.into());
-                                }
+                                return Err(err.into());
                             }
                         }
 
-                        match self.video.receive_and_process_video_frames(output_size, bitrate, Some(&mut octx), &mut self.ost_time_bases, start_ms, end_ms, &mut self.frame_ts) {
-                            Ok(encoding_status) => {
-                                if self.video.encoder.is_some() {
-                                    video_inited = true;
-                                    if !pending_packets.is_empty() {
-                                        for (stream, packet, ist_index, ost_index) in pending_packets.drain(..) {
-                                            let ost_time_base = self.ost_time_bases[ost_index as usize];
-                                            process_stream(&mut atranscoders, &mut octx, stream, packet, start_ms, end_ms, ist_index, ost_index, ost_time_base, &mut self.frame_ts)?;
-                                        }
-                                    }
-                                    any_encoded = true;
-                                }
-                                if encoding_status == Status::Finish {
-                                    encoding_video = false;
-                                }
-                                while pause_flag.load(Relaxed) {
-                                    std::thread::sleep(std::time::Duration::from_millis(100));
-                                }
-                            },
-                            Err(e) => {
-                                if !any_encoded {
-                                    return Err(e);
-                                }
+                        let encoding_status = self.video.receive_and_process_video_frames(
+                            output_size, bitrate, Some(&mut octx), &mut self.ost_time_bases,
+                            start_ms, end_ms, &mut self.frame_ts,
+                        )?;
+                        if self.video.encoder.is_some() {
+                            video_inited = true;
+                            for (input_time_base, packet, ist_index, ost_index) in pending_packets.drain(..) {
+                                let ost_time_base = self.ost_time_bases[ost_index as usize];
+                                process_stream(&mut atranscoders, &mut octx, input_time_base, packet, start_ms, end_ms, ist_index, ost_index, ost_time_base, &mut self.frame_ts)?;
                             }
+                        }
+                        if encoding_status == Status::Finish {
+                            encoding_video = false;
+                        }
+                        while pause_flag.load(Relaxed) && !cancel_flag.load(Relaxed) {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
                         }
                     }
                 } else if self.audio_codec != codec::Id::None || self.preserve_other_tracks {
                     if encoding_audio {
                         if !video_inited {
-                            pending_packets.push((stream, packet, ist_index, ost_index));
+                            pending_packets.push((input_time_base, packet, ist_index, ost_index));
                             continue;
                         }
                         let ost_time_base = self.ost_time_bases[ost_index as usize];
-                        if process_stream(&mut atranscoders, &mut octx, stream, packet, start_ms, end_ms, ist_index, ost_index, ost_time_base, &mut self.frame_ts)? {
+                        if process_stream(&mut atranscoders, &mut octx, input_time_base, packet, start_ms, end_ms, ist_index, ost_index, ost_time_base, &mut self.frame_ts)? {
                             encoding_audio = false;
                         }
                     }
@@ -480,10 +518,17 @@ impl<'a> FfmpegProcessor<'a> {
             }
             if !self.ranges_ms.is_empty() && !cancel_flag.load(Relaxed) {
                 let next_range = self.ranges_ms.remove(0);
+                if let Some(cadence) = self.video.raw_cadence.as_mut() {
+                    cadence.reset();
+                }
                 if let Some(start) = next_range.0 {
                     start_ms = Some(start);
                     let position = (start as i64).rescale((1, 1000), rescale::TIME_BASE);
                     self.input_context.seek(position, ..position)?;
+                    self.video.decoder.as_mut().ok_or(Error::DecoderNotFound)?.flush();
+                    for transcoder in atranscoders.values_mut() {
+                        transcoder.decoder.flush();
+                    }
                     self.frame_ts.add_video = self.frame_ts.last_video.unwrap_or_default() + self.frame_ts.last_duration_video;
                     self.frame_ts.add_audio = self.frame_ts.last_audio.unwrap_or_default() + self.frame_ts.last_duration_audio;
                     self.frame_ts.first = None;
@@ -495,16 +540,19 @@ impl<'a> FfmpegProcessor<'a> {
             }
         }
 
+        if cancel_flag.load(Relaxed) { return Err(FFmpegError::Cancelled); }
+
         // Flush encoders and decoders.
         {
-            let ost_time_base = self.ost_time_bases[self.video.output_index.unwrap_or_default()];
             self.video.decoder.as_mut().ok_or(Error::DecoderNotFound)?.send_eof()?;
             // self.video.decoder.as_mut().ok_or(Error::DecoderNotFound)?.flush();
             self.video.receive_and_process_video_frames(output_size, bitrate, Some(&mut octx), &mut self.ost_time_bases, start_ms, end_ms, &mut self.frame_ts)?;
-            self.video.encoder.as_mut().ok_or(Error::EncoderNotFound)?.send_eof()?;
-            if let Err(e) = self.video.receive_and_process_encoded_packets(&mut octx, ost_time_base) {
-                log::error!("Failed to flush last packet: {e:?}");
+            if let Some(filter) = self.video.video_filter.as_mut() {
+                filter.finish().map_err(FFmpegError::VideoFilter)?;
             }
+            let ost_time_base = self.ost_time_bases[self.video.output_index.unwrap_or_default()];
+            self.video.encoder.as_mut().ok_or(Error::EncoderNotFound)?.send_eof()?;
+            self.video.receive_and_process_encoded_packets(&mut octx, ost_time_base)?;
         }
         if self.audio_codec != codec::Id::None {
             for (ost_index, transcoder) in atranscoders.iter_mut() {
@@ -622,8 +670,28 @@ impl<'a> FfmpegProcessor<'a> {
                 let mut bitrate = video.bit_rate();
                 if bitrate == 0 { bitrate = context.bit_rate() as usize; }
 
-                let mut frames = stream.frames() as usize;
-                if frames == 0 { frames = (stream.duration() as f64 * f64::from(stream.time_base()) * f64::from(stream.rate())) as usize; }
+                let time_base = stream.time_base();
+                let rate = stream.rate();
+                let stream_duration_ms = stream.duration() as f64 * f64::from(time_base) * 1000.0;
+                let duration_ms = if stream_duration_ms.is_finite() && stream_duration_ms > 0.0 {
+                    stream_duration_ms
+                } else {
+                    // Matroska normally omits AVStream::duration. Prefer the video
+                    // track's duration tag to a container with a longer audio track.
+                    stream.metadata().get("DURATION").and_then(parse_track_duration_ms)
+                        .unwrap_or_else(|| context.duration().max(0) as f64 / 1000.0)
+                };
+
+                let mut frames = stream.frames().max(0) as usize;
+                if frames == 0 {
+                    if context.format().name() == "yuv4mpegpipe" && rate == time_base.invert() && stream.duration() > 0 {
+                        frames = stream.duration() as usize;
+                    } else if stream_duration_ms > 0.0 {
+                        frames = (stream.duration() as f64 * f64::from(time_base) * f64::from(rate)) as usize;
+                    } else {
+                        frames = (duration_ms / 1000.0 * f64::from(rate)).round() as usize;
+                    }
+                }
 
                 let rotation = {
                     let mut theta = 0.0;
@@ -648,7 +716,7 @@ impl<'a> FfmpegProcessor<'a> {
                 };
 
                 return Ok(VideoInfo {
-                    duration_ms: stream.duration() as f64 * f64::from(stream.time_base()) * 1000.0,
+                    duration_ms,
                     frame_count: frames,
                     fps: f64::from(stream.rate()), // or avg_frame_rate?
                     width: video.width(),
@@ -661,6 +729,41 @@ impl<'a> FfmpegProcessor<'a> {
         }
         Err(ffmpeg_next::Error::StreamNotFound)
     }
+}
+
+fn open_image_output(path: &str, pattern: &str) -> Result<format::context::Output, Error> {
+    // Image2 opens each numbered output itself. Opening AVIO here would
+    // create a literal file with the pattern as its name. Escape percents
+    // in the directory because Image2 expands the entire native path.
+    let path = if super::output_names::is_sequence(pattern) {
+        path.strip_suffix(pattern).map(|folder| format!("{}{pattern}", folder.replace('%', "%%")))
+            .unwrap_or_else(|| path.to_owned())
+    } else {
+        path.to_owned()
+    };
+    let path = std::ffi::CString::new(path).map_err(|_| Error::InvalidData)?;
+    let mut context = std::ptr::null_mut();
+    unsafe {
+        let result = ffi::avformat_alloc_output_context2(
+            &mut context, std::ptr::null_mut(), c"image2".as_ptr(), path.as_ptr(),
+        );
+        if result < 0 { return Err(Error::from(result)); }
+        if context.is_null() { return Err(Error::Unknown); }
+        Ok(format::context::Output::wrap(context))
+    }
+}
+
+fn parse_track_duration_ms(value: &str) -> Option<f64> {
+    let (hours, rest) = value.split_once(':')?;
+    let (minutes, seconds) = rest.split_once(':')?;
+    let hours = hours.parse::<u32>().ok()?;
+    let minutes = minutes.parse::<u32>().ok()?;
+    let seconds = seconds.parse::<f64>().ok()?;
+    if minutes >= 60 || !(0.0..60.0).contains(&seconds) {
+        return None;
+    }
+    let duration = (f64::from(hours) * 3600.0 + f64::from(minutes) * 60.0 + seconds) * 1000.0;
+    (duration > 0.0).then_some(duration)
 }
 
 /* unsafe extern "C" fn get_hw_format(ctx: *mut ffi::AVCodecContext, pix_fmts: *const ffi::AVPixelFormat) -> ffi::AVPixelFormat {

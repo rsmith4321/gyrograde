@@ -3,8 +3,7 @@
 
 use ffmpeg_next::{ ffi, codec, format, decoder, encoder, frame, Packet, Rescale, Rational, Error, format::context::Output, channel_layout::ChannelLayout};
 use super::audio_resampler::AudioResampler;
-use super::ffmpeg_processor::Status;
-use super::ffmpeg_processor::FrameTimestamps;
+use super::ffmpeg_processor::{FrameTimestamps, Status, received};
 
 pub struct AudioTranscoder {
     pub ost_index: usize,
@@ -17,7 +16,7 @@ impl AudioTranscoder {
     pub fn new(codec_id: codec::Id, ist: &format::stream::Stream, octx: &mut Output, ost_index: usize) -> Result<Self, Error> {
         let ctx = codec::context::Context::from_parameters(ist.parameters())?;
         let mut decoder = ctx.decoder().audio()?;
-        let codec = encoder::find(codec_id).expect("failed to find encoder").audio()?;
+        let codec = encoder::find(codec_id).ok_or(Error::EncoderNotFound)?.audio()?;
         let global = octx.format().flags().contains(format::flag::Flags::GLOBAL_HEADER);
 
         decoder.set_parameters(ist.parameters())?;
@@ -36,7 +35,7 @@ impl AudioTranscoder {
         encoder.set_rate(decoder.rate() as i32);
         encoder.set_channel_layout(channel_layout);
         // encoder.set_channels(channel_layout.channels());
-        encoder.set_format(codec.formats().expect("unknown supported formats").next().unwrap());
+        encoder.set_format(codec.formats().and_then(|mut formats| formats.next()).ok_or(Error::InvalidData)?);
         encoder.set_bit_rate(decoder.bit_rate().min(320000));
         encoder.set_max_bit_rate(decoder.max_bit_rate().min(320000));
 
@@ -68,7 +67,7 @@ impl AudioTranscoder {
         let mut status = Status::Continue;
         let mut frame = frame::Audio::empty();
 
-        while self.decoder.receive_frame(&mut frame).is_ok() {
+        while received(self.decoder.receive_frame(&mut frame))? {
 
             if let Some(ts) = frame.timestamp() {
                 let timestamp_us = ts.rescale(self.decoder.time_base(), (1, 1000000));
@@ -83,7 +82,7 @@ impl AudioTranscoder {
                         frame.set_pts(Some(new_ts.rescale((1, 1000000), self.decoder.time_base())));
 
                         self.resampler.new_frame(&mut frame)?;
-                        while let Some(out_frame) = self.resampler.run() {
+                        while let Some(out_frame) = self.resampler.run()? {
                             self.encoder.send_frame(out_frame)?;
                             self.receive_and_process_encoded_packets(octx, ost_time_base)?;
                         }
@@ -104,7 +103,7 @@ impl AudioTranscoder {
 
     pub fn receive_and_process_encoded_packets(&mut self, octx: &mut Output, ost_time_base: Rational) -> Result<(), Error> {
         let mut encoded = Packet::empty();
-        while self.encoder.receive_packet(&mut encoded).is_ok() {
+        while received(self.encoder.receive_packet(&mut encoded))? {
             encoded.set_stream(self.ost_index);
             encoded.rescale_ts(self.decoder.time_base(), ost_time_base);
             encoded.write_interleaved(octx)?;
@@ -116,8 +115,9 @@ impl AudioTranscoder {
         self.decoder.send_eof()?;
         self.receive_and_process_decoded_frames(octx, ost_time_base, start_ms, end_ms, frame_ts)?;
 
-        if let Some(out_frame) = self.resampler.flush() {
+        if let Some(out_frame) = self.resampler.flush()? {
             self.encoder.send_frame(out_frame)?;
+            self.receive_and_process_encoded_packets(octx, ost_time_base)?;
         }
 
         self.encoder.send_eof()?;

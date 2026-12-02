@@ -17,11 +17,12 @@ pub mod external_sdk;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub mod nle_plugins;
 mod cli;
+mod cli_raw;
 mod resources;
 #[cfg(not(compiled_qml))]
 mod resources_qml;
 pub mod ui { pub mod ui_tools; pub mod components { pub mod TimelineGyroChart; pub mod TimelineKeyframesView; pub mod FrequencyGraph; pub mod Settings; } }
-pub mod qt_gpu { pub mod qrhi_undistort; }
+pub mod qt_gpu { pub mod qrhi_undistort; #[cfg(feature = "ocio-runtime")] pub mod ocio_preview; }
 
 use ui::components::TimelineGyroChart::TimelineGyroChart;
 use ui::components::TimelineKeyframesView::TimelineKeyframesView;
@@ -49,17 +50,22 @@ cpp! {{
 
 fn entry() {
     let ui_live_reload = false;
+    let raw_io = cli::uses_raw_io();
+    if let Err(e) = cli::isolate_raw_stdout() {
+        eprintln!("Could not reserve raw stdout: {e}");
+        std::process::exit(1);
+    }
 
     #[cfg(target_os = "windows")]
     unsafe {
         use windows::Win32::System::Console::*;
-        if AttachConsole(ATTACH_PARENT_PROCESS).is_err() && cli::will_run_in_console() {
+        if !raw_io && AttachConsole(ATTACH_PARENT_PROCESS).is_err() && cli::will_run_in_console() {
             let _ = AllocConsole();
         }
     }
 
     let _ = util::install_crash_handler();
-    util::init_logging();
+    util::init_logging(raw_io);
     util::update_rlimit();
     util::set_android_context();
     // `log_panics` calls `std::thread::current()` from its hook. That is not
@@ -68,17 +74,20 @@ fn entry() {
     std::panic::set_hook(Box::new(|info| ::log::error!(target: "panic", "{info}")));
 
     cpp!(unsafe [] {
-        qApp->setOrganizationName("Gyroflow");
-        qApp->setOrganizationDomain("gyroflow.xyz");
-        qApp->setApplicationName("Gyroflow");
+        qApp->setOrganizationName("Ryan Smith");
+        qApp->setOrganizationDomain("github.com/rsmith4321/gyrograde");
+        qApp->setApplicationName("GyroGrade");
 
         QMessageLogger("", 0, "main").debug(QLoggingCategory("gyroflow")) << "Qt version:" << qVersion();
     });
-    ::log::debug!("Gyroflow {}", util::get_version());
+    ::log::debug!("GyroGrade {}", util::get_version());
 
     let mut open_file = String::new();
     let mut open_preset = String::new();
-    if cli::run(&mut open_file, &mut open_preset) {
+    if let Some(status) = cli::run(&mut open_file, &mut open_preset) {
+        if status != std::process::ExitCode::SUCCESS {
+            std::process::exit(1);
+        }
         return;
     }
 
@@ -177,6 +186,10 @@ fn entry() {
     });
     let screen_size_inch = cpp!(unsafe[] -> f64 as "double" { auto size = QGuiApplication::primaryScreen()->physicalSize(); return std::sqrt(std::pow(size.width(), 2.0) + std::pow(size.height(), 2.0)) / (2.54 * 10.0); });
     let mut dpi = cpp!(unsafe[] -> f64 as "double" { return QGuiApplication::primaryScreen()->logicalDotsPerInch() / 96.0; });
+    // macOS reports 72 dpi, which made the UI three quarters size; use its points as-is.
+    if cfg!(target_os = "macos") {
+        dpi *= 96.0 / 72.0;
+    }
     if cfg!(any(target_os = "android", target_os = "ios")) {
         dpi *= 1.2;
     }
