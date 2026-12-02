@@ -366,7 +366,7 @@ deploy features="" default_features="true":
     xcopy /Y "$ProjectDir\_deployment\windows\Gyroflow_with_console.bat" "$TargetDir\"
     if (("{{features}}" -split "[ ,]") -contains "ocio-runtime") {
         # Shared official OCIO prefix and the Qt module used by generated preview shaders.
-        xcopy /Y "$Env:OCIO_ROOT\bin\OpenColorIO_2_4.dll"                "$TargetDir\"
+        [IO.File]::Copy((Join-Path $env:OCIO_ROOT "bin/OpenColorIO_2_4.dll"), (Join-Path $TargetDir "OpenColorIO_2_4.dll"), $true)
         xcopy /Y "$QtDir\bin\Qt6ShaderTools.dll"                           "$TargetDir\"
     }
     $ExeHash = (Get-FileHash -LiteralPath "$CargoTarget\gyroflow.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
