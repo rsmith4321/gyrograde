@@ -1,0 +1,92 @@
+name: Windows LLVM recipe smoke
+on:
+  push:
+    branches: [codex/windows-llvm-smoke-20261202]
+
+permissions:
+  contents: read
+
+jobs:
+  llvm:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify the pinned LLVM kit, Visual Studio headers and cached reuse
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $root = $PWD.Path
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -version '[18.0,19.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio 2026 C++ toolset was not found' }
+          & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          if ($env:VCToolsVersion -notmatch '^14\.(\d+)\.' -or [int]$Matches[1] -lt 52) {
+            throw "Expected Visual Studio 14.52 or later; received $env:VCToolsVersion"
+          }
+          Write-Host "MSVC toolset $env:VCToolsVersion"
+          $work = "$env:RUNNER_TEMP/gyrograde-llvm-recipe-smoke"
+          $ext = "$work/ext"
+          $old = "$ext/llvm/bin"
+          New-Item -ItemType Directory -Path $old -Force | Out-Null
+          Set-Content "$old/clang.exe" 'placeholder for a stale unversioned install'
+          $recipe = [IO.File]::ReadAllText("$root/_scripts/windows.just")
+          $common = [IO.File]::ReadAllText("$root/_scripts/common.just")
+          $version = [regex]::Match($common,'(?m)^WindowsLLVMVersion := "([^"]+)"').Groups[1].Value
+          if (!$version) { throw 'Could not read the LLVM version from common.just' }
+          $kit = "$ext/llvm-$version"
+          $bin = "$kit/bin"
+          $start = $recipe.IndexOf('    function Test-ClangKit(')
+          if ($start -lt 0) { throw 'LLVM install block missing' }
+          $end = $recipe.IndexOf('    # ―', $start)
+          $block = $recipe.Substring($start, $end-$start)
+          $block = $block.Replace('{{LLVMPath}}', $bin).Replace('{{WindowsLLVMDir}}', $kit).Replace('{{WindowsLLVMVersion}}', $version)
+          if ($block -match '{{') { throw 'Unexpected recipe interpolation' }
+          $install = [scriptblock]::Create($block)
+          Set-Location $ext
+          $archive = "clang+llvm-$version-x86_64-pc-windows-msvc.tar.xz"
+          Set-Content $archive 'interrupted archive fixture'
+          & $install
+          $expectedHash = 'd96c2cc1736f4eb7fa43cb9bbdf56d93551a9ae0a9aadb9c99c3c3b2b712a234'
+          $archiveHash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($archiveHash -ne $expectedHash -or (Get-Content "$kit/archive-sha256" -Raw).Trim() -ne $expectedHash) {
+            throw 'Unexpected archive digest or installed kit receipt'
+          }
+          if ((Get-Content "$old/clang.exe" -Raw) -notmatch 'stale unversioned') { throw 'Legacy kit was modified' }
+          & "$bin/clang.exe" --version
+          $source = "$work/check-stl.cpp"
+          Set-Content $source '#include <vector>', 'std::vector<int> smoke{1,2,3};'
+          foreach ($target in @('x86_64-pc-windows-msvc','aarch64-pc-windows-msvc')) {
+            & "$bin/clang.exe" "--target=$target" -std=c++20 -fsyntax-only $source
+          }
+          $env:GG_LIBCLANG_BIN = $bin
+          @'
+          import ctypes, os
+          from pathlib import Path
+          root = Path(os.environ["GG_LIBCLANG_BIN"])
+          with os.add_dll_directory(str(root)):
+              dll = ctypes.CDLL(str(root / "libclang.dll"))
+              class CXString(ctypes.Structure):
+                  _fields_ = [("data", ctypes.c_void_p), ("private_flags", ctypes.c_uint)]
+              dll.clang_getClangVersion.restype = CXString
+              dll.clang_getCString.argtypes = [CXString]
+              dll.clang_getCString.restype = ctypes.c_char_p
+              dll.clang_disposeString.argtypes = [CXString]
+              version = dll.clang_getClangVersion()
+              try:
+                  text = dll.clang_getCString(version).decode()
+                  print(text)
+                  assert "clang version 22.1.8" in text, text
+              finally:
+                  dll.clang_disposeString(version)
+          '@ | Set-Content "$work/check-libclang.py"
+          python "$work/check-libclang.py"
+          $previousTime = (Get-Item "$bin/clang.exe").LastWriteTimeUtc
+          function Invoke-WebRequest { throw 'Cached invocation unexpectedly downloaded LLVM' }
+          & $install
+          if ((Get-Item "$bin/clang.exe").LastWriteTimeUtc -ne $previousTime -or
+              @(Get-ChildItem -Filter "llvm-$version.previous-*").Count -ne 0) {
+            throw 'Cached invocation replaced the LLVM kit'
+          }
+          Write-Host 'LLVM recipe smoke passed: verified archive, runnable Clang/libclang, current Visual Studio headers, x64/ARM64 targets, and unchanged cached kit.'
