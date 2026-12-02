@@ -14,6 +14,11 @@ management and remembered camera/profile choices with links to official DJI,
 GoPro and Insta360 downloads; manufacturer files are not bundled.
 See [LUT library usage](docs/LUT-LIBRARY.md). Source footage and embedded motion data are preserved.
 
+### Changes in 1.1.1
+
+- Fixed intermittent tearing during threaded exports. FFmpeg can finish reading each frame while GyroGrade prepares the next one.
+- Windows exports now fall back to CPU promptly when the machine has no usable GPU compute driver.
+
 ### Changes in 1.1.0
 
 - Adjust **Luma gamma** before the LUT in Color settings, or use `--gamma 1.5` on the command line. Existing projects open at neutral gamma.
