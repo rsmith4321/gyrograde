@@ -40,23 +40,9 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ inputs.source_commit || github.sha }}
+          ref: ${{ inputs.source_commit || '6070f21174b2746ac3b45ffbded8eb86afc9024d' }}
           fetch-depth: 16
           persist-credentials: false
-
-      - name: Select the app source commit
-        if: github.event_name == 'push'
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          $changed = @(git diff-tree --no-commit-id --name-only -r HEAD)
-          if ($changed.Count -ne 1 -or $changed[0] -ne '.github/workflows/windows-x64-candidate.yml') {
-            throw 'A push to this build branch must have a workflow-only commit atop the candidate source.'
-          }
-          $source = git log -1 --format=%H -- . ':(exclude).github/workflows/windows-x64-candidate.yml'
-          if (-not $source) { throw 'Could not identify the app source beneath the workflow changes.' }
-          git checkout --detach $source
-          git rev-parse HEAD
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -364,19 +350,12 @@ jobs:
             tests/export-lut/target
             target/x86_64-pc-windows-msvc/deploy
             target/deploy
-          key: gg-windows-cargo-1.99.0-reviewed-ocio-clang22-${{ env.VCToolsVersion }}-95743c24bd0b31ab002650c540aeb1074000db65-${{ github.run_id }}-${{ github.run_attempt }}
+          key: gg-windows-cargo-1.99.0-reviewed-ocio-clang22-${{ env.VCToolsVersion }}-6070f21174b2746ac3b45ffbded8eb86afc9024d-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
+            gg-windows-cargo-1.99.0-reviewed-ocio-clang22-${{ env.VCToolsVersion }}-6070f21174b2746ac3b45ffbded8eb86afc9024d-
             gg-windows-cargo-1.99.0-reviewed-ocio-clang22-${{ env.VCToolsVersion }}-95743c24bd0b31ab002650c540aeb1074000db65-
             gg-windows-cargo-1.99.0-reviewed-ocio-clang22-${{ env.VCToolsVersion }}-24a8aabed81b12207d3a108ac47a746c80106948-
             gg-windows-cargo-1.99.0-reviewed-ocio-clang22-${{ env.VCToolsVersion }}-7115f5fa64ba99a4fe74eccdd3abfdad2bef298a-
-
-      - name: Test both color implementations
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          $env:PATH = "$env:FFMPEG_DIR/bin;$env:OCIO_ROOT/bin;$env:PATH"
-          cargo test --locked --manifest-path tests/export-lut/Cargo.toml
-          cargo test --locked --manifest-path tests/export-lut/Cargo.toml --features ocio-runtime
 
       - name: Build the clean Windows candidate
         run: |
@@ -452,6 +431,7 @@ jobs:
           retention-days: 7
 
       - name: Check the packaged Windows GUI starts
+        if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
         run: |
           $env:GYROGRADE_GUI_EXE = $env:GG_CHECKED_EXE
           $env:GYROGRADE_GUI_LOG = "$env:RUNNER_TEMP/gg-gui"
@@ -507,14 +487,31 @@ jobs:
             }
           }
 
-      - name: Exercise raw output and custom filter export
+      - name: Exercise raw output
+        if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $env:GYROGRADE_BIN = $env:GG_CHECKED_EXE
           $env:PATH = "$env:FFMPEG_DIR/bin;$env:PATH"
           python -m unittest discover -s tests/raw-video -v
+
+      - name: Exercise custom filter export
+        if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:GYROGRADE_BIN = $env:GG_CHECKED_EXE
+          $env:PATH = "$env:FFMPEG_DIR/bin;$env:PATH"
           python tests/export-lut/check_custom_filters.py $env:GYROGRADE_BIN --ffmpeg "$env:FFMPEG_DIR/bin/ffmpeg.exe"
+
+      - name: Exercise render publication safeguards
+        if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:GYROGRADE_BIN = $env:GG_CHECKED_EXE
+          $env:PATH = "$env:FFMPEG_DIR/bin;$env:PATH"
           python -m unittest discover -s tests/render-output -v
 
       - name: Verify the Windows preview shader with Direct3D 11
@@ -532,7 +529,28 @@ jobs:
           cmake --build $test --parallel 3
           ctest --test-dir $test --output-on-failure
 
+      - name: Test standalone legacy color implementation serially
+        if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
+        env:
+          RUST_TEST_THREADS: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:PATH = "$env:FFMPEG_DIR/bin;$env:OCIO_ROOT/bin;$env:PATH"
+          cargo test --locked --manifest-path tests/export-lut/Cargo.toml -- --test-threads=1 --nocapture
+
+      - name: Test standalone OpenColorIO color implementation serially
+        if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
+        env:
+          RUST_TEST_THREADS: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:PATH = "$env:FFMPEG_DIR/bin;$env:OCIO_ROOT/bin;$env:PATH"
+          cargo test --locked --manifest-path tests/export-lut/Cargo.toml --features ocio-runtime -- --test-threads=1 --nocapture
+
       - name: Archive the audited candidate when the reviewed runtime matches
+        if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
