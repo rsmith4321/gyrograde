@@ -54,7 +54,12 @@ export MACOSX_DEPLOYMENT_TARGET := "10.15"
 
 # ――――――――――――――――――――――――――――――――――――――― Clang ―――――――――――――――――――――――――――――――――――――――――
 LlvmLibDir := if os() == "linux" { `d=""; for x in $(ls -d /usr/lib/llvm-*/lib 2>/dev/null | sort -V); do v=${x#/usr/lib/llvm-}; v=${v%/lib}; [ "$v" -ge 13 ] 2>/dev/null && d=$x; done; if [ -z "$d" ]; then v=$(llvm-config --version 2>/dev/null | cut -d. -f1); [ "${v:-0}" -ge 13 ] 2>/dev/null && d=$(llvm-config --libdir 2>/dev/null); fi; echo "$d"` } else { "" }
-export LIBCLANG_PATH := if os() == "macos" {
+WindowsLLVMVersion := "22.1.8"
+WindowsLLVMDir := ExtDir / ("llvm-" + WindowsLLVMVersion)
+# The Android recipe still manages its own unversioned LLVM kit.
+export LIBCLANG_PATH := if file_name(justfile()) == "windows.just" {
+   env_var_or_default("LIBCLANG_PATH", WindowsLLVMDir / "bin")
+} else if os() == "macos" {
    DYLD_FALLBACK_LIBRARY_PATH
 } else {
    if path_exists(ExtDir / "llvm/bin") == "true" {

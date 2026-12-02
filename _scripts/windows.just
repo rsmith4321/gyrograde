@@ -1,6 +1,7 @@
 import 'common.just'
 
 NameSuffix := if Arch == "aarch64" { "windows-arm64" } else { "windows64" }
+export CLANG_PATH := LLVMPath / "clang.exe"
 
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ Dependencies ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -86,35 +87,84 @@ install-deps:
     # ――――――――――――――――――――――――――――――――――――――― OpenCV ――――――――――――――――――――――――――――――――――――――――
 
     # ――――――――――――――――――――――――――――――――――――――― LLVM ――――――――――――――――――――――――――――――――――――――――
-    $Clang = "{{LLVMPath}}\clang.exe"
-    $LLVMReady = (Test-Path -LiteralPath "{{LLVMPath}}\libclang.dll") -and (Test-Path -LiteralPath $Clang)
-    if ($LLVMReady) {
-        $ClangVersion = (& $Clang --version) -join " "
-        $LLVMReady = $LASTEXITCODE -eq 0 -and ($ClangVersion -match "clang version (\d+)" -and [int]$Matches[1] -ge 20)
+    function Test-ClangKit([string]$Bin, [int]$MinimumMajor) {
+        $Clang = Join-Path $Bin "clang.exe"
+        if (!(Test-Path -LiteralPath $Clang -PathType Leaf) -or
+            !(Test-Path -LiteralPath (Join-Path $Bin "libclang.dll") -PathType Leaf)) { return $false }
+        try {
+            $Version = (& $Clang --version) -join " "
+            if ($LASTEXITCODE -ne 0 -or !($Version -match "clang version (\d+)") -or [int]$Matches[1] -lt $MinimumMajor) {
+                return $false
+            }
+            $ResourceDir = (& $Clang -print-resource-dir) -join ""
+            return ($LASTEXITCODE -eq 0 -and $ResourceDir -and
+                (Test-Path -LiteralPath (Join-Path $ResourceDir "include/stddef.h") -PathType Leaf))
+        } catch {
+            return $false
+        }
     }
-    if (-not $LLVMReady) {
-        # LLVM runs on the build host, including x64-to-ARM64 cross builds.
-        $LLVMHost = "x86_64"
-        $LLVMSHA256 = "f229769f11d6a6edc8ada599c0cda964b7dee6ab1a08c6cf9dd7f513e85b107f"
-        if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
-            $LLVMHost = "aarch64"
-            $LLVMSHA256 = "0df3e81e8fe26370dd2b60b9e009d81cd130d3fdc41b257434aa663c5d9f0c13"
+
+    $DefaultBin = Join-Path "{{WindowsLLVMDir}}" "bin"
+    if ([IO.Path]::GetFullPath("{{LLVMPath}}") -ne [IO.Path]::GetFullPath($DefaultBin)) {
+        # Older VS toolsets can still use a matching LLVM 20 or 21 installation.
+        $MinimumMajor = 22
+        if ($env:VCToolsVersion -match "^14\.(\d+)\." -and [int]$Matches[1] -lt 52) { $MinimumMajor = 20 }
+        if (!(Test-ClangKit "{{LLVMPath}}" $MinimumMajor)) {
+            throw "LIBCLANG_PATH must be the bin directory of a working LLVM $MinimumMajor+ kit with matching clang.exe and libclang.dll."
         }
-        $LLVMPackage = "clang+llvm-20.1.8-$LLVMHost-pc-windows-msvc"
-        $LLVMArchive = "$LLVMPackage.tar.xz"
-        if (-not (Test-Path -LiteralPath $LLVMArchive)) {
-            Invoke-WebRequest -Uri "https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/$LLVMArchive" -OutFile $LLVMArchive
+    } else {
+        # libclang runs in the Rust build process, even when that process cross-compiles to ARM64.
+        $RustHost = (& rustc -vV) -join " "
+        if ($LASTEXITCODE -ne 0 -or !($RustHost -match "host: (x86_64|aarch64)-pc-windows-msvc")) {
+            throw "Could not identify the x64 or ARM64 Windows Rust build host."
         }
-        if ((Get-FileHash -LiteralPath $LLVMArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $LLVMSHA256) {
-            throw "LLVM archive SHA-256 mismatch; refusing to extract it."
+        $LLVMHost = $Matches[1]
+        $LLVMSHA256 = if ($LLVMHost -eq "aarch64") {
+            "de718c58ebbc5f61d58c17b90457fcf42983bc2c4a4aba3e010d108713bfd7f1"
+        } else {
+            "d96c2cc1736f4eb7fa43cb9bbdf56d93551a9ae0a9aadb9c99c3c3b2b712a234"
         }
-        New-Item -ItemType Directory -Path "llvm" -Force | Out-Null
-        # Only the compiler, matching libclang and resource headers are needed.
-        # Portable archive extraction avoids running an installer or editing PATH.
-        tar -xf $LLVMArchive -C llvm --strip-components 1 "$LLVMPackage/bin/clang.exe" "$LLVMPackage/bin/libclang.dll" "$LLVMPackage/lib/clang"
-        if ($LASTEXITCODE -ne 0) { throw "LLVM portable archive extraction failed." }
-        & .\llvm\bin\clang.exe --version
-        if ($LASTEXITCODE -ne 0) { throw "LLVM compiler does not execute." }
+        $ReceiptPath = Join-Path "{{WindowsLLVMDir}}" "archive-sha256"
+        $CachedHash = if (Test-Path -LiteralPath $ReceiptPath) { (Get-Content -LiteralPath $ReceiptPath -Raw).Trim() }
+        if ($CachedHash -ne $LLVMSHA256 -or !(Test-ClangKit $DefaultBin 22)) {
+            $LLVMPackage = "clang+llvm-{{WindowsLLVMVersion}}-$LLVMHost-pc-windows-msvc"
+            $LLVMArchive = "$LLVMPackage.tar.xz"
+            $Suffix = [Guid]::NewGuid().ToString("N")
+            if (!(Test-Path -LiteralPath $LLVMArchive -PathType Leaf) -or
+                (Get-FileHash -LiteralPath $LLVMArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $LLVMSHA256) {
+                $TempArchive = "$LLVMArchive.download-$Suffix"
+                try {
+                    Invoke-WebRequest -Uri "https://github.com/llvm/llvm-project/releases/download/llvmorg-{{WindowsLLVMVersion}}/$LLVMArchive" -OutFile $TempArchive
+                    if ((Get-FileHash -LiteralPath $TempArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $LLVMSHA256) {
+                        throw "LLVM archive SHA-256 mismatch; refusing to extract it."
+                    }
+                    Move-Item -LiteralPath $TempArchive -Destination $LLVMArchive -Force
+                } finally {
+                    if (Test-Path -LiteralPath $TempArchive) { Remove-Item -LiteralPath $TempArchive -Force }
+                }
+            }
+            $TempKit = "{{WindowsLLVMDir}}.incoming-$Suffix"
+            $PreviousKit = "{{WindowsLLVMDir}}.previous-$Suffix"
+            New-Item -ItemType Directory -Path $TempKit | Out-Null
+            try {
+                tar -xf $LLVMArchive -C $TempKit --strip-components 1 "$LLVMPackage/bin/clang.exe" "$LLVMPackage/bin/libclang.dll" "$LLVMPackage/lib/clang"
+                if ($LASTEXITCODE -ne 0 -or !(Test-ClangKit (Join-Path $TempKit "bin") 22)) {
+                    throw "LLVM portable kit could not be extracted or executed."
+                }
+                Set-Content -LiteralPath (Join-Path $TempKit "archive-sha256") -Value $LLVMSHA256
+                if (Test-Path -LiteralPath "{{WindowsLLVMDir}}") {
+                    Move-Item -LiteralPath "{{WindowsLLVMDir}}" -Destination $PreviousKit
+                }
+                Move-Item -LiteralPath $TempKit -Destination "{{WindowsLLVMDir}}"
+            } catch {
+                if ((Test-Path -LiteralPath $PreviousKit) -and !(Test-Path -LiteralPath "{{WindowsLLVMDir}}")) {
+                    Move-Item -LiteralPath $PreviousKit -Destination "{{WindowsLLVMDir}}"
+                }
+                throw
+            } finally {
+                if (Test-Path -LiteralPath $TempKit) { Remove-Item -LiteralPath $TempKit -Recurse -Force }
+            }
+        }
     }
     # ――――――――――――――――――――――――――――――――――――――― LLVM ――――――――――――――――――――――――――――――――――――――――
 

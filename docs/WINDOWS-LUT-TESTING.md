@@ -109,19 +109,19 @@ in the ignored checkout-local `ext/cargo-app` directory, outside OneDrive.
 Copies of the supplied project have Windows file URLs and separate neutral and
 colored output paths; original clip, LUT and project remain preserved.
 
-The first application build exposed two compiler setup problems: the local
-libclang wheel did not include a `clang.exe`, and LLVM 19.1.7 was rejected by the
-new MSVC headers (`STL1000`, requires Clang 20 or newer). Windows setup now pins
-LLVM 20.1.8 portable archives, verifies the official release SHA-256, extracts
-only the compiler, matching libclang and resource headers, and checks the
-compiler version before reuse. The package follows the **build host** architecture,
-so an x64-to-ARM64 cross build uses x64 Clang. No installer or global PATH change
-is required. The x64 archive hash is
-`f229769f11d6a6edc8ada599c0cda964b7dee6ab1a08c6cf9dd7f513e85b107f`;
-ARM64 is separately pinned to
-`0df3e81e8fe26370dd2b60b9e009d81cd130d3fdc41b257434aa663c5d9f0c13`.
-Actual x64 compiler execution and the complete build passed; ARM64 compiler
-execution is untested. Recipe parsing and the version-readiness check also pass.
+Modern Visual Studio headers require Clang 22 or later for OpenCV bindgen.
+The Windows recipe installs the official portable LLVM 22.1.8 archive under
+`ext/llvm-22.1.8`, checks its pinned SHA-256, and keeps only Clang, libclang and
+the resource headers. Existing LLVM 20 installations under `ext/llvm` stay
+available for older checkouts. The managed download matches the Rust build
+host, so x64-to-ARM64 cross builds use the x64 kit.
+
+Run `just -f _scripts/windows.just install-deps` from the Visual Studio
+Developer PowerShell before building. To use a different LLVM installation,
+set `LIBCLANG_PATH` to its `bin` directory with a matching `clang.exe` and
+`libclang.dll`. The recipe checks the compiler version. An override may use
+LLVM 20 or 21 when the active Visual Studio toolset reports a version earlier
+than 14.52. This setup requires no installer or global PATH changes.
 The local MDK 0.39.0 playback SDK was extracted separately and supplied with
 `MDK_SDK`; its archive hash is
 `5620e05359f692f6d9ecabc6e49bf62adf4e061f568a18355210bfac70f716a5`.
