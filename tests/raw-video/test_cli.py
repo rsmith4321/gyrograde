@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 
 BINARY = os.environ.get("GYROGRADE_BIN")
@@ -160,11 +161,16 @@ class RawVideoCli(unittest.TestCase):
             process = subprocess.Popen([BINARY, str(self.source), "--raw-stdout", SPEC, *OUTPUT, *SYNC],
                                        cwd=self.path, env=self.env, stdin=subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=log)
+            # read() itself can block before wait() gets a chance to enforce its timeout.
+            deadline = threading.Timer(60, process.kill)
+            deadline.start()
             try:
                 first_frame = process.stdout.read(FRAME_BYTES)
                 process.stdout.close()
                 status = process.wait(timeout=60)
             finally:
+                deadline.cancel()
+                deadline.join()
                 if process.poll() is None:
                     process.kill()
                     process.wait(timeout=5)

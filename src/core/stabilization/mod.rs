@@ -596,6 +596,15 @@ impl Stabilization {
                     }
                 }
             }
+
+            #[cfg(target_os = "windows")]
+            if self.initialized_backend.is_none()
+                && matches!(buffers.input.data, BufferSource::Cpu { .. })
+                && matches!(buffers.output.data, BufferSource::Cpu { .. }) {
+                // Retry when the configuration or selected device changes, instead of
+                // looking for an unavailable GPU again on every software-rendered frame.
+                self.initialized_backend = BackendType::Cpu(hash);
+            }
         }
     }
 

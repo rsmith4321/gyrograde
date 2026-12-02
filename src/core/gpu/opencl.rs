@@ -40,6 +40,21 @@ lazy_static::lazy_static! {
 const EXCLUSIONS: &[&'static str] = &["Microsoft Basic Render Driver"];
 
 impl OclWrapper {
+    fn platforms() -> Vec<Platform> {
+        #[cfg(target_os = "windows")]
+        {
+            // The Windows ICD loader is present even on machines without an OpenCL driver.
+            // ocl retries that case for ten seconds before panicking on each enumeration.
+            let mut count = 0;
+            let status = unsafe { ocl::core::ffi::clGetPlatformIDs(0, std::ptr::null_mut(), &mut count) };
+            if status == ocl::core::ffi::CL_PLATFORM_NOT_FOUND_KHR ||
+                (status == ocl::core::ffi::CL_SUCCESS && count == 0) {
+                return Vec::new();
+            }
+        }
+        Platform::list()
+    }
+
     fn get_properties(buffers: Option<&Buffers>) -> ocl::builders::ContextProperties {
         let mut props = ocl::builders::ContextProperties::new();
         if let Some(buffers) = buffers {
@@ -60,7 +75,7 @@ impl OclWrapper {
     pub fn list_devices() -> Vec<String> {
         let devices = std::panic::catch_unwind(|| -> Vec<String> {
             let mut ret = Vec::new();
-            for p in Platform::list() {
+            for p in Self::platforms() {
                 if let Ok(devs) = Device::list(p, Some(ocl::flags::DeviceType::new().gpu().accelerator())) {
                     ret.extend(devs.into_iter().filter_map(|x| Some(format!("{} {}: {}", p.name().ok()?, x.name().ok()?, x.version().ok()?))));
                 }
@@ -92,7 +107,7 @@ impl OclWrapper {
 
     pub fn set_device(index: usize, buffers: &Buffers) -> ocl::Result<()> {
         let mut i = 0;
-        for p in Platform::list() {
+        for p in Self::platforms() {
             if let Ok(devs) = Device::list(p, Some(ocl::flags::DeviceType::new().gpu().accelerator())) {
                 for d in devs {
                     if EXCLUSIONS.iter().any(|x| d.name().unwrap_or_default().contains(x)) { continue; }
@@ -117,7 +132,8 @@ impl OclWrapper {
 
     pub fn initialize_context(buffers: Option<&Buffers>) -> ocl::Result<(String, String)> {
         // List all devices
-        Platform::list().iter().for_each(|p| {
+        let platforms = Self::platforms();
+        platforms.iter().for_each(|p| {
             if let Ok(devs) = Device::list(p, Some(ocl::flags::DeviceType::new().gpu().accelerator())) {
                 ::log::debug!("OpenCL devices: {:?} {:?} {:?}", p.name(), p.version(), devs.iter().filter_map(|x| x.name().ok()).collect::<Vec<String>>());
             }
@@ -127,7 +143,7 @@ impl OclWrapper {
         let mut device = None;
         let preference = [ "nvidia", "quadro", "radeon", "geforce", "firepro", "accelerated parallel processing", "graphics" ];
         'outer: for pref in preference {
-            for p in Platform::list() {
+            for &p in &platforms {
                 if let Ok(devs) = Device::list(p, Some(ocl::flags::DeviceType::new().gpu().accelerator())) {
                     for d in devs.iter() {
                         let name = format!("{} {}", p.name().unwrap_or_default(),  d.name().unwrap_or_default());
@@ -142,7 +158,7 @@ impl OclWrapper {
         }
         if device.is_none() {
             // Try first GPU
-            'outer2: for p in Platform::list() {
+            'outer2: for &p in &platforms {
                 if let Ok(devs) = Device::list(p, Some(ocl::flags::DeviceType::new().gpu().accelerator())) {
                     for d in devs.iter() {
                         if let Ok(ocl::core::DeviceInfoResult::Type(typ)) = d.info(ocl::core::DeviceInfo::Type) {
