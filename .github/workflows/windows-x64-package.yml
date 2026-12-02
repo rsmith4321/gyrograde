@@ -1,0 +1,423 @@
+name: GyroGrade Windows x64 package verification
+
+on:
+  push:
+    branches: [codex/windows-x64-package]
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: Hosted build run providing the exact candidate executable and clean build receipt
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  package:
+    if: github.repository == 'rsmith4321/gyrograde'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GG_APP_SOURCE: '6070f21174b2746ac3b45ffbded8eb86afc9024d'
+      GG_BUILD_RUN: ${{ inputs.source_run || '46910258094' }}
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.GG_APP_SOURCE }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+          architecture: x64
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gyrograde-windows-clean-build
+          path: ${{ runner.temp }}/gg-built
+          run-id: ${{ env.GG_BUILD_RUN }}
+          github-token: ${{ github.token }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ffmpeg-slim-win64
+          path: ${{ runner.temp }}/ffmpeg-slim
+          run-id: '38057762428'
+          github-token: ${{ github.token }}
+
+      - name: Create an audited runtime from the reviewed Windows providers
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ProgressPreference = 'SilentlyContinue'
+          $tools = Join-Path $env:RUNNER_TEMP 'gg-windows-pkg'
+          New-Item -ItemType Directory $tools | Out-Null
+          function Need-File($directory, $filename) {
+            $values = @(Get-ChildItem $directory -Recurse -Filter $filename -File)
+            if ($values.Count -ne 1) { throw "Expected one $filename below $directory" }
+            return $values[0].FullName
+          }
+          $exe = Need-File "$env:RUNNER_TEMP/gg-built" 'Gyroflow.exe'
+          $receipt = Need-File "$env:RUNNER_TEMP/gg-built" 'win64-deploy.json'
+          $built = Get-Content $receipt -Raw | ConvertFrom-Json
+          $prior = "$tools/reviewed-runtime.zip"
+          Invoke-WebRequest 'https://github.com/rsmith4321/gyrograde/releases/download/plus-v1.0.2/GyroGrade-1.0.2-r2-windows-x64.zip' -OutFile $prior
+
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vsJson = & $vswhere -latest -version '[18.0,19.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json | Out-String
+          $vs = @($vsJson | ConvertFrom-Json)
+          if ($vs.Count -ne 1 -or !$vs[0].isComplete -or $vs[0].isPrerelease) { throw 'Need one stable, complete Visual Studio 2026 installation.' }
+          $vc = Join-Path $vs[0].installationPath 'VC'
+          $redistRoot = (Resolve-Path "$vc/Redist/MSVC").Path
+          $crtDir = (Resolve-Path -LiteralPath $built.crt_source).Path
+          $relative = [IO.Path]::GetRelativePath($redistRoot, $crtDir)
+          if ($relative -notmatch '^14\.\d+\.\d+\\x64\\Microsoft\.VC145\.CRT$') { throw "Unexpected MSVC redist directory: $crtDir" }
+          $redistText = Get-ChildItem $vs[0].installationPath -Recurse -Filter 'Redist.txt' -File | Where-Object {
+            (Get-Content $_.FullName -Raw) -match 'aka\.ms/vs/18/redistribution'
+          } | Select-Object -First 1
+          if (!$redistText) { throw 'The selected Visual Studio install has no version-matched Redist.txt.' }
+          $crt = @(Get-ChildItem -LiteralPath $crtDir -Filter '*.dll' -File | ForEach-Object {
+            $signature = Get-AuthenticodeSignature -LiteralPath $_.FullName
+            [pscustomobject]@{
+              name = $_.Name
+              sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              file_version = $_.VersionInfo.FileVersion.Split(' ')[0]
+              signature = [string]$signature.Status
+              signer = $signature.SignerCertificate.Subject
+            }
+          })
+          @{visual_studio = $vs[0]; build_run = $env:GG_BUILD_RUN; directory = $crtDir; dlls = $crt} |
+            ConvertTo-Json -Depth 8 | Set-Content "$tools/crt.json" -Encoding utf8
+          Copy-Item $redistText.FullName "$tools/Redist.txt"
+
+          @'
+          #!/usr/bin/env python3
+          """Assemble a Windows X64 stage with a verified app, reviewed DLLs, and current CRT."""
+          import argparse
+          import hashlib
+          import json
+          import shutil
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          BASELINE_SHA256 = 'b44e365029c00797669bdf0a7f9ff948608d8ae483eabfdd225a75a982f08a17'
+          REVIEWED_NOTICE_SHA256 = '04dcf4dda54f98c5663534d49093dc56dd2caa13db2c39422477b40081115074'
+
+
+          def digest(path):
+              with path.open('rb') as source:
+                  return hashlib.file_digest(source, 'sha256').hexdigest()
+
+
+          def identity(path, relative):
+              return {'path': relative, 'bytes': path.stat().st_size, 'sha256': digest(path)}
+
+
+          def package_members(archive):
+              for info in archive.infolist():
+                  parts = PurePosixPath(info.filename).parts
+                  if not parts or parts[0] != 'GyroGrade' or '..' in parts or any('\\' in part or ':' in part for part in parts):
+                      raise ValueError(f'Unexpected member {info.filename!r} in reviewed runtime')
+                  if info.is_dir() or len(parts) < 2:
+                      continue
+                  if parts[1].lower() in {'notices', 'ui', 'gyroflow.exe'}:
+                      continue
+                  yield info, Path(*parts[1:])
+
+
+          def assemble(args):
+              if digest(args.baseline) != BASELINE_SHA256:
+                  raise ValueError('Prior Windows runtime ZIP does not match the reviewed release')
+              if digest(args.notices) != REVIEWED_NOTICE_SHA256:
+                  raise ValueError('Reviewed Windows notice packet does not have the expected identity')
+              notice = json.loads(args.notices.read_text(encoding='utf-8'))
+              receipt = json.loads(args.receipt.read_text(encoding='ascii'))
+              if receipt['dirty'] is not False or receipt['commit'] != args.source or receipt['exe_sha256'] != digest(args.binary):
+                  raise ValueError('Executable does not match the clean final app source build receipt')
+              if receipt.get('target') != 'x86_64-pc-windows-msvc' or receipt.get('features') != 'opencv,ocio-runtime' or receipt.get('default_features') is not False:
+                  raise ValueError('Unexpected platform or feature set in Windows build receipt')
+              expected = {entry['path'].lower(): entry for entry in notice['staged_inventory']}
+              allowed_crt = {path: entry for path, entry in expected.items() if entry['component'] == 'msvc-crt'}
+              observed_crt = {path.name.lower(): path for path in args.crt.glob('*.dll')}
+              if set(observed_crt) != set(allowed_crt):
+                  raise ValueError('The selected Microsoft redist does not contain the reviewed x64 CRT filename set')
+
+              args.runtime.mkdir()
+              with zipfile.ZipFile(args.baseline) as archive:
+                  for info, relative in package_members(archive):
+                      path = args.runtime / relative
+                      path.parent.mkdir(parents=True, exist_ok=True)
+                      with archive.open(info) as source, path.open('xb') as destination:
+                          shutil.copyfileobj(source, destination)
+              existing = {
+                  path.relative_to(args.runtime).as_posix().lower(): path
+                  for path in args.runtime.rglob('*') if path.is_file() and path.suffix.lower() == '.dll'
+              }
+              if set(existing) != set(expected):
+                  raise ValueError('DLL inventory from the release ZIP differs from the reviewed notice packet')
+              for name, path in existing.items():
+                  facts = expected[name]
+                  if path.stat().st_size != facts['bytes'] or digest(path) != facts['sha256']:
+                      raise ValueError(f'{name} differs from the reviewed DLL bytes')
+              for name, path in observed_crt.items():
+                  shutil.copyfile(path, existing[name])
+              shutil.copyfile(args.binary, args.runtime / 'Gyroflow.exe')
+
+              dlls = [identity(existing[name], entry['path']) | {'component': entry['component']} for name, entry in expected.items()]
+              output = {
+                  'application_source': args.source,
+                  'application_sha256': receipt['exe_sha256'],
+                  'reviewed_runtime_sha256': BASELINE_SHA256,
+                  'reviewed_manifest_sha256': REVIEWED_NOTICE_SHA256,
+                  'crt_source': str(args.crt),
+                  'dll_inventory': dlls,
+              }
+              args.output.write_text(json.dumps(output, indent=2) + '\n', encoding='utf-8')
+
+
+          def main():
+              parser = argparse.ArgumentParser(description=__doc__)
+              for name in ['baseline', 'notices', 'receipt', 'binary', 'crt', 'runtime', 'output']:
+                  parser.add_argument(f'--{name}', type=Path, required=True)
+              parser.add_argument('--source', required=True)
+              assemble(parser.parse_args())
+
+
+          if __name__ == '__main__':
+              main()
+          '@ | Set-Content "$tools/reuse-runtime.py" -Encoding utf8
+          @'
+          #!/usr/bin/env python3
+          """Bind the reviewed Windows notice packet to a verified app-local VC runtime."""
+          import argparse
+          import hashlib
+          import json
+          import shutil
+          from pathlib import Path
+
+          REDISTRIBUTION = 'https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution'
+          VS_TERMS = 'https://visualstudio.microsoft.com/license-terms/vs2026-ga-pro-enterprise/'
+          CRT_TERMS = 'https://visualstudio.microsoft.com/license-terms/vs2026-ga-visualcpp-v14-redist-runtime/'
+
+
+          def write_json(file, value):
+              file.write_text(json.dumps(value, indent=2) + '\n', encoding='utf-8', newline='\n')
+
+
+          def sha256(file):
+              return hashlib.sha256(file.read_bytes()).hexdigest()
+
+
+          def bind(args):
+              source = args.notices / 'native' / 'windows-x64'
+              original_path = source / 'MANIFEST.json'
+              original = json.loads(original_path.read_text(encoding='utf-8'))
+              proof = json.loads(args.proof.read_text(encoding='utf-8'))
+              crt = json.loads(args.crt.read_text(encoding='utf-8-sig'))
+              if proof['reviewed_manifest_sha256'] != sha256(original_path):
+                  raise ValueError('Reviewed manifest digest differs from runtime proof')
+              if crt['visual_studio']['isPrerelease'] or not crt['visual_studio']['isComplete']:
+                  raise ValueError('Visual Studio install is incomplete or pre-release')
+
+              inventory = {item['path'].lower(): item for item in proof['dll_inventory']}
+              originals = {item['path'].lower(): item for item in original['staged_inventory']}
+              exports = {item['name'].lower(): item for item in crt['dlls']}
+              expected = {path for path, item in originals.items() if item['component'] == 'msvc-crt'}
+              if set(inventory) != set(originals) or set(exports) != expected:
+                  raise ValueError('Assembled runtime library filenames differ from the reviewed packet')
+              for name, item in inventory.items():
+                  reviewed = originals[name]
+                  if name not in expected:
+                      if any(item[field] != reviewed[field] for field in ('bytes', 'sha256', 'component')):
+                          raise ValueError(f'Reused DLL differs from the prior reviewed bytes: {name}')
+                      continue
+                  actual = exports[name]
+                  if actual['sha256'] != item['sha256'] or actual['signature'] != 'Valid' or 'Microsoft' not in actual['signer']:
+                      raise ValueError(f'Unverified Microsoft redistributable: {name}')
+                  reviewed['bytes'] = item['bytes']
+                  reviewed['sha256'] = item['sha256']
+                  reviewed['mapping_basis'] = 'Copied unmodified from the selected Visual Studio x64 VC145 redistributable directory'
+
+              version = exports['msvcp140.dll']['file_version']
+              if any(item['file_version'] != version for item in exports.values()):
+                  raise ValueError('Visual C++ redistributable files have mixed FileVersions')
+              if not args.redist.read_bytes().strip() or args.redist.name != 'Redist.txt':
+                  raise ValueError('Expected nonempty Redist.txt from the selected Visual Studio install')
+
+              shutil.copytree(args.notices, args.output)
+              native = args.output / 'native' / 'windows-x64'
+              component = original['components']['msvc-crt']
+              shutil.rmtree(native / f"msvc-crt-{component['version']}")
+              folder = f'msvc-crt-{version}'
+              notice_file = f'{folder}/MICROSOFT-RUNTIME.txt'
+              redist_file = f'{folder}/provenance/Redist.txt'
+              crt_file = f'{folder}/PROVENANCE.json'
+              (native / redist_file).parent.mkdir(parents=True)
+              shutil.copyfile(args.redist, native / redist_file)
+              files = ', '.join(sorted(exports))
+              (native / notice_file).write_text(
+                  'Microsoft Visual C++ runtime files\n\n'
+                  f'{files}\n\n'
+                  f'GyroGrade includes version {version} of the Microsoft Visual C++ x64 runtime. '
+                  'The files are copied unmodified from the Microsoft Visual Studio 2026 redistributable directory. '
+                  'Microsoft retains ownership. These files are governed by the Microsoft license terms, '
+                  'including the applicable distribution and end-user use restrictions and warranty terms.\n\n'
+                  f'Microsoft distributable code list\n{REDISTRIBUTION}\n\n'
+                  f'Visual Studio 2026 Enterprise license\n{VS_TERMS}\n\n'
+                  f'Visual C++ runtime license\n{CRT_TERMS}\n', encoding='utf-8', newline='\n')
+              crt['microsoft_urls'] = [REDISTRIBUTION, VS_TERMS, CRT_TERMS]
+              write_json(native / crt_file, crt)
+              component.update(
+                  version=version,
+                  identity={'dll_file_version': version, 'staged_dll_count': len(expected)},
+                  notice_members=[notice_file],
+                  provenance_members=[crt_file, redist_file],
+                  release_provenance={'status': 'COMPLETE', 'gaps': [], 'resolved': [{
+                      'id': 'crt-terms', 'class': 'resolved',
+                      'text': 'Selected installed x64 VC145 CRT files are byte-recorded and signed by Microsoft. The Microsoft distributable list and software license references accompany the package.',
+                  }]},
+              )
+              original['native_application'] = {
+                  'source': proof['application_source'], 'exe_sha256': proof['application_sha256'],
+              }
+              original['staged_inventory_source'] = {
+                  'reviewed_runtime_zip_sha256': proof['reviewed_runtime_sha256'],
+                  'reviewed_notice_manifest_sha256': proof['reviewed_manifest_sha256'],
+                  'crt_source': proof['crt_source'], 'staged_dll_count': len(inventory),
+                  'note': 'Every previously reviewed native library is reused byte-for-byte except the Microsoft x64 CRT. The selected compiler release provides the replacement runtime.',
+              }
+              original['members'] = [item for item in original['members'] if item['component'] != 'msvc-crt']
+              for relative, role in [(crt_file, 'provenance'), (redist_file, 'provenance'), (notice_file, 'notice')]:
+                  file = native / relative
+                  original['members'].append({'path': relative, 'bytes': file.stat().st_size, 'sha256': sha256(file), 'component': 'msvc-crt', 'role': role})
+              output_manifest = native / 'MANIFEST.json'
+              write_json(output_manifest, original)
+              print(f'{version}\n{sha256(output_manifest)}')
+
+
+          def main():
+              parser = argparse.ArgumentParser(description=__doc__)
+              for name in ['notices', 'proof', 'crt', 'redist', 'output']:
+                  parser.add_argument(f'--{name}', type=Path, required=True)
+              bind(parser.parse_args())
+
+
+          if __name__ == '__main__':
+              main()
+          '@ | Set-Content "$tools/bind-reviewed-notices.py" -Encoding utf8
+
+          $runtime = "$tools/runtime"
+          python "$tools/reuse-runtime.py" --baseline $prior --notices resources/notices/native/windows-x64/MANIFEST.json `
+            --receipt $receipt --binary $exe --crt $crtDir --runtime $runtime --source $env:GG_APP_SOURCE --output "$tools/runtime-proof.json"
+          $bound = @(python "$tools/bind-reviewed-notices.py" --notices resources/notices --proof "$tools/runtime-proof.json" `
+            --crt "$tools/crt.json" --redist "$tools/Redist.txt" --output "$tools/notices")
+          if ($bound.Count -ne 2) { throw 'Expected CRT FileVersion and verified notice SHA-256.' }
+          $minimum, $manifest = $bound
+          python -I _scripts/notices/verify_native_notices.py "$tools/notices/native/windows-x64" --repo-root . --manifest-sha256 $manifest --require-release-complete
+          python -m pip install --require-hashes -r _scripts/requirements-package.txt
+          python _scripts/package_plus.py windows $runtime "$tools/staged" --binary $exe --deploy-receipt $receipt `
+            --msvc-redist-floor $minimum --licenses "$tools/notices" --native-notices-sha256 $manifest
+
+      - name: Check the packaged Windows GUI starts
+        run: |
+          $env:GYROGRADE_GUI_EXE = "$env:RUNNER_TEMP/gg-windows-pkg/staged/GyroGrade/Gyroflow.exe"
+          $env:GYROGRADE_GUI_LOG = "$env:RUNNER_TEMP/gg-windows-pkg/gui"
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $runtime = Split-Path -Parent $env:GYROGRADE_GUI_EXE
+          $gui = $env:GYROGRADE_GUI_LOG
+          New-Item -ItemType Directory -Force $gui | Out-Null
+          $env:GYROGRADE_DATA_DIR = Join-Path $gui 'profile'
+          New-Item -ItemType Directory -Force $env:GYROGRADE_DATA_DIR | Out-Null
+          $env:PATH = "$env:SystemRoot/System32;$env:SystemRoot"
+          $env:QT_QPA_PLATFORM = 'windows'
+          $process = Start-Process -FilePath $env:GYROGRADE_GUI_EXE -WorkingDirectory $runtime -PassThru `
+            -RedirectStandardOutput "$gui/stdout.txt" -RedirectStandardError "$gui/stderr.txt"
+
+          function Read-StartupLog {
+            $paths = @("$gui/stdout.txt", "$gui/stderr.txt", "$env:GYROGRADE_DATA_DIR/gyroflow.log")
+            return (($paths | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object {
+              Get-Content -LiteralPath $_ -Raw
+            }) -join "`n")
+          }
+
+          try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(60)
+            $readySince = $null
+            do {
+              Start-Sleep -Milliseconds 400
+              $process.Refresh()
+              $startupLog = Read-StartupLog
+              $qmlFailure = '(?im)QQmlApplicationEngine failed to load|(?:qrc:|\.qml:\d+).*?(?:\bis not a type\b|\bType .+ unavailable\b|\bmodule .+ is not installed\b|\bCannot assign to non-existent property\b)'
+              if ($startupLog -match $qmlFailure) { throw "Packaged GUI QML load failed: $($Matches[0])" }
+              if ($process.HasExited) { throw "Packaged GUI exited early (code $($process.ExitCode))." }
+
+              if ($process.MainWindowHandle -ne [IntPtr]::Zero -and $process.MainWindowTitle -match '^GyroGrade 1\.1\.1$') {
+                if ($null -eq $readySince) { $readySince = [DateTime]::UtcNow }
+                if (([DateTime]::UtcNow - $readySince).TotalSeconds -ge 5) {
+                  Write-Output "Verified live packaged GUI window: $($process.MainWindowTitle)"
+                  return
+                }
+              } else {
+                $readySince = $null
+              }
+            } while ([DateTime]::UtcNow -lt $deadline)
+
+            throw 'The packaged executable did not open a persistent Windows GyroGrade window.'
+          } finally {
+            Read-StartupLog | Write-Output
+            if (!$process.HasExited) {
+              if (!$process.CloseMainWindow() -or !$process.WaitForExit(5000)) {
+                $process.Kill()
+                $process.WaitForExit()
+              }
+            }
+          }
+
+      - name: Smoke-test the exact staged runtime
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tools = Join-Path $env:RUNNER_TEMP 'gg-windows-pkg'
+          $exe = "$tools/staged/GyroGrade/Gyroflow.exe"
+          $env:GYROGRADE_DATA_DIR = "$tools/profile"
+          $originalPath = $env:PATH
+          $env:PATH = "$env:SystemRoot/System32;$env:SystemRoot"
+          $version = & $exe --version | Out-String
+          if ($version -notmatch '(?m)^GyroGrade v1\.1\.1') { throw "Unexpected version: $version" }
+          $env:PATH = $originalPath
+          $ff = 'ffmpeg-n9.0.2-22-g46d8f462ee-win64-gpl-shared-9.0-gyroflowplus-slim'
+          $archive = "$env:RUNNER_TEMP/ffmpeg-slim/btbn/artifacts/$ff.zip"
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne '0926f6aca7b98307394f363973c0418cdb98ab61893f3f6a8de0e1be627a5de6') { throw 'FFmpeg SHA-256 mismatch.' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $tools
+          $env:PATH = "$tools/$ff/bin;$env:PATH"
+          $env:GYROGRADE_BIN = $exe
+          python -m unittest discover -s tests/raw-video -v
+          python tests/export-lut/check_custom_filters.py $exe --ffmpeg "$tools/$ff/bin/ffmpeg.exe"
+          python -m unittest discover -s tests/render-output -v
+          Set-Location "$tools/staged"
+          7z a -tzip GyroGrade-1.1.1-windows-x64-candidate.zip GyroGrade
+          Get-FileHash -LiteralPath GyroGrade-1.1.1-windows-x64-candidate.zip -Algorithm SHA256
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: '!cancelled()'
+        with:
+          name: gyrograde-windows-x64-package-verification
+          path: |
+            ${{ runner.temp }}/gg-windows-pkg/crt.json
+            ${{ runner.temp }}/gg-windows-pkg/Redist.txt
+            ${{ runner.temp }}/gg-windows-pkg/runtime-proof.json
+            ${{ runner.temp }}/gg-windows-pkg/gui/**
+            ${{ runner.temp }}/gg-windows-pkg/staged/**/BUILD.json
+            ${{ runner.temp }}/gg-windows-pkg/staged/**/PACKAGE.json
+            ${{ runner.temp }}/gg-windows-pkg/staged/GyroGrade-1.1.1-windows-x64-candidate.zip
+          if-no-files-found: warn
+          retention-days: 7
