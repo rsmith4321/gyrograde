@@ -60,7 +60,7 @@ jobs:
           if ($vs.Count -ne 1 -or !$vs[0].isComplete -or $vs[0].isPrerelease) { throw 'Need one stable, complete Visual Studio 2026 installation.' }
           $vc = Join-Path $vs[0].installationPath 'VC'
           $redistRoot = (Resolve-Path "$vc/Redist/MSVC").Path
-          $crtDir = (Get-ChildItem -LiteralPath $redistRoot -Directory | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1).FullName
+          $crtDir = (Get-ChildItem -LiteralPath $redistRoot -Directory | Where-Object { $_.Name -match '^14\.\d+\.\d+$' } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1).FullName
           $crtDir = Join-Path $crtDir 'x64/Microsoft.VC145.CRT'
           Expand-Archive -LiteralPath $prior -DestinationPath "$tools/prior"
           $exe = "$tools/prior/GyroGrade/Gyroflow.exe"
