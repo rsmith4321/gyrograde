@@ -4,7 +4,7 @@
 use qmetaobject::*;
 
 use crate::{ core, rendering, util };
-use super::queued_color;
+use super::{output_names, queued_color, queued_project};
 use crate::core::StabilizationManager;
 use core::filesystem;
 use core::stabilization_params::ReadoutDirection;
@@ -12,7 +12,6 @@ use std::sync::{ Arc, atomic::{ AtomicBool, AtomicUsize, Ordering::SeqCst } };
 use std::cell::RefCell;
 use std::collections::{ HashMap, HashSet };
 use parking_lot::RwLock;
-use regex::Regex;
 
 #[derive(Default, Clone, SimpleListItem, Debug)]
 pub struct RenderQueueItem {
@@ -41,19 +40,23 @@ impl RenderQueueItem {
     pub fn get_status(&self) -> &JobStatus { &self.status }
 }
 
-// A queued job's LUT, like its project file, is bookmarked in app scope: the queue is kept in the app settings
+// Queue references use app-scoped bookmarks because the queue is stored in app settings.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-fn create_lut_bookmark(url: &str) -> Option<String> { Some(filesystem::apple::create_bookmark(url, false, None)) }
+fn create_queue_bookmark(url: &str) -> Option<String> { Some(filesystem::apple::create_bookmark(url, false, None)) }
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-fn resolve_lut_bookmark(bookmark: &str) -> Option<String> { Some(filesystem::apple::resolve_bookmark(bookmark, None).0) }
+fn resolve_queue_bookmark(bookmark: &str) -> Option<String> { Some(filesystem::apple::resolve_bookmark(bookmark, None).0) }
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-fn create_lut_bookmark(_url: &str) -> Option<String> { None }
+fn create_queue_bookmark(_url: &str) -> Option<String> { None }
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-fn resolve_lut_bookmark(_bookmark: &str) -> Option<String> { None }
+fn resolve_queue_bookmark(_bookmark: &str) -> Option<String> { None }
 
-/// A project imported for the queue's Edit, with that job's own colour laid over its output
+pub(crate) fn queued_snapshot_project_file(project: &serde_json::Value) -> Option<String> {
+    queued_project::project_file(project, resolve_queue_bookmark).filter(|url| filesystem::exists(url))
+}
+
+/// A legacy project imported for the queue's Edit, with saved color laid over its output
 pub(crate) fn with_queued_color(project: serde_json::Value, queued_color: Option<&serde_json::Value>) -> serde_json::Value {
-    queued_color::restore_project(project, queued_color, resolve_lut_bookmark)
+    queued_color::restore_project(project, queued_color, resolve_queue_bookmark)
 }
 
 #[derive(Default, Clone, Debug, Eq, PartialEq)]
@@ -94,7 +97,10 @@ pub struct RenderOptions {
     pub use_gpu: bool,
     pub audio: bool,
     pub pixel_format: String,
+    #[serde(skip)]
+    pub overwrite_existing_output: bool,
     pub lut_url: String,
+    pub gamma: LumaGamma,
     pub brightness: f64,
     pub contrast: f64,
     pub shadows: f64,
@@ -114,6 +120,14 @@ pub struct RenderOptions {
     pub audio_codec: String,
     pub interpolation: String,
 }
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct LumaGamma(pub f64);
+
+impl Default for LumaGamma {
+    fn default() -> Self { Self(1.0) }
+}
+
 impl RenderOptions {
     pub fn settings_string(&self, fps: f64) -> String {
         let codec_info = match self.codec.as_ref() {
@@ -126,21 +140,6 @@ impl RenderOptions {
         format!("{}x{} {:.3}fps | {}", self.output_width, self.output_height, fps, codec_info)
     }
 
-    pub fn get_encoder_options_dict(&self) -> ffmpeg_next::Dictionary<'_> {
-        let re = Regex::new(r#"-([^\s"]+)\s+("[^"]+"|[^\s"]+)"#).unwrap();
-
-        let mut options = ffmpeg_next::Dictionary::new();
-        for x in re.captures_iter(&self.encoder_options) {
-            if let Some(k) = x.get(1) {
-                if let Some(v) = x.get(2) {
-                    let k = k.as_str();
-                    let v = v.as_str().trim_matches('"');
-                    options.set(k, v);
-                }
-            }
-        }
-        options
-    }
     pub fn get_metadata_dict(&self) -> ffmpeg_next::Dictionary<'_> {
         let mut metadata = ffmpeg_next::Dictionary::new();
         let mut comment = format!("Original filename: {}\n{}", self.input_filename, self.metadata.comment);
@@ -172,6 +171,7 @@ impl RenderOptions {
             if let Some(v) = obj.get("pixel_format")   .and_then(|x| x.as_str())  { self.pixel_format = v.to_string(); }
 
             if let Some(v) = obj.get("lut_url").and_then(|x| x.as_str()) { self.lut_url = v.to_string(); }
+            if let Some(v) = obj.get("gamma").and_then(|x| x.as_f64()) { self.gamma = LumaGamma(v); }
             if let Some(v) = obj.get("brightness").and_then(|x| x.as_f64()) { self.brightness = v; }
             if let Some(v) = obj.get("contrast").and_then(|x| x.as_f64()) { self.contrast = v; }
             if let Some(v) = obj.get("shadows").and_then(|x| x.as_f64()) { self.shadows = v; }
@@ -224,7 +224,9 @@ impl RenderOptions {
                     self.output_folder = filesystem::path_to_url(&new_folder);
                     ::log::info!("= {}", self.output_folder);
                 } else {
-                    self.output_folder = v.to_string();
+                    // Keep a file URL until the muxer opens it so a literal
+                    // percent or sequence placeholder is decoded exactly once.
+                    self.output_folder = filesystem::path_to_url(v);
                 }
             }
             if let Some(v) = obj.get("output_filename").and_then(|x| x.as_str()).filter(|x| !x.is_empty()) {
@@ -241,7 +243,7 @@ pub struct RenderQueue {
     pub queue: qt_property!(RefCell<SimpleListModel<RenderQueueItem>>; NOTIFY queue_changed),
     jobs: HashMap<u32, Job>,
 
-    add: qt_method!(fn(&mut self, additional_data: String, thumbnail_url: QString) -> u32),
+    add: qt_method!(fn(&mut self, additional_data: String, thumbnail_url: QString, overwrite: bool) -> u32),
     remove: qt_method!(fn(&mut self, job_id: u32)),
     clear: qt_method!(fn(&mut self)),
 
@@ -251,7 +253,8 @@ pub struct RenderQueue {
 
     render_job: qt_method!(fn(&mut self, job_id: u32)),
     cancel_job: qt_method!(fn(&self, job_id: u32)),
-    reset_job: qt_method!(fn(&self, job_id: u32)),
+    reset_job: qt_method!(fn(&mut self, job_id: u32)),
+    approve_overwrite: qt_method!(fn(&mut self, job_id: u32)),
     get_gyroflow_data: qt_method!(fn(&self, job_id: u32) -> QString),
 
     add_file: qt_method!(fn(&mut self, url: String, gyro_url: String, additional_data: String) -> u32),
@@ -264,7 +267,7 @@ pub struct RenderQueue {
     set_error_string: qt_method!(fn(&mut self, job_id: u32, err: QString)),
     set_processing_resolution: qt_method!(fn(&mut self, target_height: i32)),
 
-    file_exists_in_folder: qt_method!(fn(&self, folder: QUrl, filename: QString) -> bool),
+    file_exists_in_folder: qt_method!(fn(&self, folder: QUrl, filename: QString, separate_trims: bool, job_id: u32) -> bool),
     move_item: qt_method!(fn(&mut self, job_id: u32, step: i32)),
 
     save_render_queue: qt_method!(fn(&self)),
@@ -308,8 +311,10 @@ pub struct RenderQueue {
 
     parallel_renders: qt_property!(i32; WRITE set_parallel_renders),
     pub export_project: qt_property!(u32),
+    pub(crate) raw_stdout: bool,
     pub export_metadata: Option<(usize, String, serde_json::Value)>,
     pub export_stmap: Option<(usize, String)>,
+    pub cli_gamma: Option<LumaGamma>,
     pub overwrite_mode: qt_property!(u32),
 
     pub request_close: qt_signal!(),
@@ -363,10 +368,10 @@ impl RenderQueue {
     }
 
     pub fn get_total_frames(&self) -> u64 {
-        self.queue.try_borrow().map(|x| x.iter().map(|v| v.total_frames).sum::<u64>() - self.start_frame).unwrap_or_default()
+        self.queue.try_borrow().map(|x| x.iter().map(|v| v.total_frames).sum::<u64>().saturating_sub(self.start_frame)).unwrap_or_default()
     }
     pub fn get_current_frame(&self) -> u64 {
-        self.queue.try_borrow().map(|x| x.iter().map(|v| v.current_frame).sum::<u64>() - self.start_frame).unwrap_or_default()
+        self.queue.try_borrow().map(|x| x.iter().map(|v| v.current_frame).sum::<u64>().saturating_sub(self.start_frame)).unwrap_or_default()
     }
 
     pub fn set_pixel_format(&mut self, job_id: u32, format: String) {
@@ -387,8 +392,10 @@ impl RenderQueue {
     }
 
     pub fn set_job_output_filename(&mut self, job_id: u32, new_filename: QString, start: bool) {
+        if new_filename.is_empty() { return; }
         if let Some(job) = self.jobs.get_mut(&job_id) {
             job.render_options.output_filename = new_filename.to_string();
+            job.render_options.overwrite_existing_output = false;
             job.project_data = Self::get_gyroflow_data_internal(&job.stab, &job.additional_data, &job.render_options);
         }
         update_model!(self, job_id, itm {
@@ -429,7 +436,7 @@ impl RenderQueue {
         });
     }
 
-    pub fn add(&mut self, additional_data: String, thumbnail_url: QString) -> u32 {
+    pub fn add(&mut self, additional_data: String, thumbnail_url: QString, overwrite: bool) -> u32 {
         let job_id = if self.editing_job_id > 0 {
             self.editing_job_id
         } else {
@@ -444,13 +451,7 @@ impl RenderQueue {
             if let Some(out) = obj.get("output") {
                 if let Ok(mut render_options) = serde_json::from_value(out.clone()) as serde_json::Result<RenderOptions> {
                     render_options.update_from_json(out);
-                    let project_url = self.stabilizer.input_file.read().project_file_url.clone();
-                    if let Some(project_url) = project_url {
-                        // Save project file on disk
-                        if let Err(e) = self.stabilizer.export_gyroflow_file(&project_url, core::GyroflowProjectType::WithGyroData, &additional_data) {
-                            ::log::warn!("Failed to save project file: {}: {:?}", project_url, e);
-                        }
-                    }
+                    render_options.overwrite_existing_output = overwrite;
                     let stab = self.stabilizer.get_cloned();
 
                     // If it's added from main UI, never do the additional autosync, nor the optical analysis (it's done there)
@@ -517,10 +518,9 @@ impl RenderQueue {
         }
         drop(params);
 
-        let project_data = Self::get_gyroflow_data_internal(&stab, &additional_data, &render_options);
-
         render_options.input_url = stab.input_file.read().url.clone();
-        render_options.input_filename = filesystem::get_filename(&stab.input_file.read().url);
+        render_options.input_filename = filesystem::get_filename(&render_options.input_url);
+        let project_data = Self::get_gyroflow_data_internal(&stab, &additional_data, &render_options);
 
         self.jobs.insert(job_id, Job {
             queue_index: 0,
@@ -599,12 +599,53 @@ impl RenderQueue {
         }
     }
 
+    pub(crate) fn configure_raw_io(
+        &mut self,
+        job_id: u32,
+        raw_stdin: bool,
+        raw_stdout: Option<&crate::cli_raw::RawVideoSpec>,
+        explicit_output: Option<&serde_json::Value>,
+    ) -> Result<(), String> {
+        let job = self.jobs.get_mut(&job_id).ok_or("Missing raw video job")?;
+        let options = &mut job.render_options;
+        if raw_stdin && !job.stab.gyro.read().has_motion() {
+            return Err("No motion data could be loaded from the external gyro log".into());
+        }
+        if let Some(spec) = raw_stdout {
+            if let Some(settings) = explicit_output {
+                options.update_from_json(settings);
+            }
+            let params = job.stab.params.read();
+            let fps = params.get_scaled_fps();
+            if (fps - spec.fps()).abs() > 0.00001_f64.max(spec.fps() * 0.00001) ||
+                (params.video_speed - 1.0).abs() > f64::EPSILON ||
+                job.stab.keyframes.read().is_keyframed_internally(&gyroflow_core::keyframes::KeyframeType::VideoSpeed)
+            {
+                return Err(format!("Raw stdout requires the video frame rate ({fps:.6} fps) and no speed changes"));
+            }
+            drop(params);
+            options.codec = "Raw YUV".into();
+            options.codec_options.clear();
+            options.use_gpu = false;
+            options.audio = false;
+            options.preserve_other_tracks = false;
+            options.export_trims_separately = false;
+            options.output_width = spec.width;
+            options.output_height = spec.height;
+            options.pixel_format = spec.pixel_format.into();
+            job.stab.set_output_size(spec.width, spec.height);
+            let export_settings = QString::from(options.settings_string(fps));
+            update_model!(self, job_id, item {
+                item.display_output_path = QString::from("stdout");
+                item.export_settings = export_settings;
+            });
+        }
+        Ok(())
+    }
+
     pub fn start(&mut self) {
         let paused = self.pause_flag.load(SeqCst);
 
-        for (_id, job) in self.jobs.iter() {
-            job.cancel_flag.store(false, SeqCst);
-        }
         self.pause_flag.store(false, SeqCst);
 
         self.status = QString::from("active");
@@ -631,35 +672,39 @@ impl RenderQueue {
             }
         }
 
-        if !paused {
-            loop {
-                if self.get_active_render_count() >= self.parallel_renders.max(1) as usize {
+        loop {
+            if self.get_active_render_count() >= self.parallel_renders.max(1) as usize {
+                break;
+            }
+
+            let mut job_id = None;
+            for v in self.queue.borrow().iter() {
+                if v.current_frame == 0 && v.total_frames > 0 && v.status == JobStatus::Queued && (v.processing_progress == 0.0 || v.processing_progress == 1.0) {
+                    job_id = Some(v.job_id);
                     break;
                 }
-
-                let mut job_id = None;
-                for v in self.queue.borrow().iter() {
-                    if v.current_frame == 0 && v.total_frames > 0 && v.status == JobStatus::Queued && (v.processing_progress == 0.0 || v.processing_progress == 1.0) {
-                        job_id = Some(v.job_id);
-                        break;
-                    }
-                }
-                if let Some(job_id) = job_id {
-                    self.render_job(job_id);
-                } else {
-                    if self.get_active_render_count() == 0 {
+            }
+            if let Some(job_id) = job_id {
+                self.render_job(job_id);
+            } else {
+                if self.get_active_render_count() == 0 {
+                    let all_finished = {
+                        let queue = self.queue.borrow();
+                        queue.row_count() > 0 && queue.iter().all(|v| v.status == JobStatus::Finished)
+                    };
+                    if all_finished && self.start_timestamp > 0 {
                         self.post_render_action();
-                        self.queue_finished();
-
-                        self.start_frame = 0;
-                        self.start_timestamp = 0;
-                        self.progress_changed();
-
-                        self.status = QString::from("stopped");
-                        self.status_changed();
                     }
-                    break;
+                    self.queue_finished();
+
+                    self.start_frame = 0;
+                    self.start_timestamp = 0;
+                    self.progress_changed();
+
+                    self.status = QString::from("stopped");
+                    self.status_changed();
                 }
+                break;
             }
         }
     }
@@ -675,6 +720,9 @@ impl RenderQueue {
         for (_id, job) in self.jobs.iter() {
             job.cancel_flag.store(true, SeqCst);
         }
+        self.start_timestamp = 0;
+        self.start_frame = 0;
+        self.paused_timestamp = None;
         self.status = QString::from("stopped");
         self.status_changed();
     }
@@ -739,9 +787,17 @@ impl RenderQueue {
             job.cancel_flag.store(true, SeqCst);
         }
     }
-    pub fn reset_job(&self, job_id: u32) {
-        if let Some(job) = self.jobs.get(&job_id) {
+    pub fn approve_overwrite(&mut self, job_id: u32) {
+        if let Some(job) = self.jobs.get_mut(&job_id) {
+            job.render_options.overwrite_existing_output = true;
+        }
+        self.reset_job(job_id);
+    }
+
+    pub fn reset_job(&mut self, job_id: u32) {
+        if let Some(job) = self.jobs.get_mut(&job_id) {
             job.cancel_flag.store(true, SeqCst);
+            job.cancel_flag = Arc::new(AtomicBool::new(false));
         }
         update_model!(self, job_id, itm {
             itm.error_string = QString::default();
@@ -749,17 +805,13 @@ impl RenderQueue {
             itm.status = JobStatus::Queued;
         });
     }
-    pub fn update_status(&mut self) {
-        for v in self.queue.borrow().iter() {
-            if v.total_frames > 0 && v.status == JobStatus::Rendering {
-                self.status = QString::from("active");
-                self.status_changed();
-                return;
-            }
+    fn finish_render_attempt(&mut self) {
+        if self.get_active_render_count() == 0 {
+            core::clear_gpu_cache_on_all_workers();
         }
-
-        self.status = QString::from("stopped");
-        self.status_changed();
+        if self.status == "active".into() {
+            self.start();
+        }
     }
 
     pub fn save_render_queue(&self) {
@@ -802,31 +854,16 @@ impl RenderQueue {
     }
 
     fn get_gyroflow_data_internal(stab: &StabilizationManager, additional_data: &str, render_options: &RenderOptions) -> Option<String> {
-        if let Some(url) = stab.input_file.read().project_file_url.as_ref() {
-            if filesystem::exists(url) {
-                // The project file can be saved again with another grade before this job renders
-                let color = serde_json::to_value(render_options).ok().and_then(|x| queued_color::snapshot(&x, create_lut_bookmark));
-                #[cfg(any(target_os = "macos", target_os = "ios"))]
-                {
-                    return Some(serde_json::json!({ "project_file": url, "project_file_bookmark": filesystem::apple::create_bookmark(&url, false, None), "queued_color": color }).to_string());
-                }
-                #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-                {
-                    return Some(serde_json::json!({ "project_file": url, "queued_color": color }).to_string());
-                }
-            }
-        }
-        let mut additional_data = additional_data.to_owned();
-        if let Ok(serde_json::Value::Object(mut obj)) = serde_json::from_str(&additional_data) as serde_json::Result<serde_json::Value> {
-            if let Ok(output) = serde_json::to_value(&render_options) {
-                obj.insert("output".into(), output);
-            }
-            additional_data = serde_json::to_string(&obj).unwrap_or_default();
-        }
-        if let Ok(data) = stab.export_gyroflow_data(core::GyroflowProjectType::Simple, &additional_data, None) {
-            return Some(data);
-        }
-        None
+        let project_file = stab.input_file.read().project_file_url.clone();
+        let additional_data = queued_project::snapshot_settings(
+            additional_data,
+            serde_json::to_value(render_options).ok()?,
+            project_file.as_deref(),
+            create_queue_bookmark,
+        );
+        // The queue owns the configuration and parsed motion data. Passing no
+        // destination URL produces app-scoped bookmarks for this in-memory file.
+        stab.export_gyroflow_data(core::GyroflowProjectType::WithGyroData, &additional_data, None).ok()
     }
 
     pub fn get_gyroflow_data(&self, job_id: u32) -> QString {
@@ -838,6 +875,30 @@ impl RenderQueue {
     }
 
     pub fn render_job(&mut self, job_id: u32) {
+        // CLI presets can change destinations and trims. Verify the final settings
+        // here, even for jobs that passed the earlier GUI check.
+        let conflict = self.jobs.get(&job_id).and_then(|job| {
+            let queue = self.queue.borrow();
+            if !self.checks_video_output() || job.queue_index >= queue.row_count() as usize
+                || matches!(queue[job.queue_index].status, JobStatus::Rendering | JobStatus::Finished) {
+                return None;
+            }
+            let names = Self::output_names(job);
+            if self.overlaps_source(&job.render_options.output_folder, &names) {
+                return Some(QString::from("The export would replace an input file. Choose a different output filename or folder."));
+            }
+            (!job.render_options.overwrite_existing_output && Self::output_exists_on_disk(&job.render_options.output_folder, &names))
+                .then(|| Self::output_exists_message(job))
+        });
+        if let Some(msg) = conflict {
+            update_model!(self, job_id, itm {
+                itm.error_string = msg.clone();
+                itm.status = JobStatus::Error;
+            });
+            self.error(job_id, msg, QString::default(), QString::default());
+            return;
+        }
+
         if let Some(job) = self.jobs.get(&job_id) {
             {
                 let mut q = self.queue.borrow_mut();
@@ -854,6 +915,10 @@ impl RenderQueue {
                 }
             }
             job.cancel_flag.store(false, SeqCst);
+            let generation = Arc::downgrade(&job.cancel_flag);
+            let current_job = move |queue: &Self| {
+                queue.jobs.get(&job_id).is_some_and(|job| generation.ptr_eq(&Arc::downgrade(&job.cancel_flag)))
+            };
 
             let stab = job.stab.clone();
 
@@ -861,7 +926,9 @@ impl RenderQueue {
 
             let rendered_frames = Arc::new(AtomicUsize::new(0));
             let rendered_frames2 = rendered_frames.clone();
+            let is_current = current_job.clone();
             let progress = util::qt_queued_callback_mut(QPointer::from(self as &Self), move |this, (progress, current_frame, total_frames, finished, is_conversion): (f64, usize, usize, bool, bool)| {
+                if !is_current(this) { return; }
                 rendered_frames2.store(current_frame, SeqCst);
 
                 let mut start_time = 0;
@@ -890,33 +957,21 @@ impl RenderQueue {
                 this.render_progress(job_id, progress, current_frame, total_frames, finished, start_time as f64, is_conversion);
                 this.progress_changed();
 
-                let is_queue_active = this.status == "active".into();
                 if finished {
-                    // Drop cached GPU pipelines across render workers to reclaim VRAM
-                    // before the next job starts. Skip if another render is still active.
-                    if this.get_active_render_count() == 0 {
-                        core::clear_gpu_cache_on_all_workers();
-                    }
-                    if this.get_pending_count() > 0 && is_queue_active {
-                        // Start the next one
-                        this.start();
-                    } else {
-                        this.start_timestamp = 0;
-                        this.start_frame = 0;
-                        this.update_status();
-                        if is_queue_active {
-                            this.post_render_action();
-                        }
-                    }
+                    this.finish_render_attempt();
                 }
             });
+            let is_current = current_job.clone();
             let processing = util::qt_queued_callback_mut(QPointer::from(self as &Self), move |this, progress: f64| {
+                if !is_current(this) { return; }
                 update_model!(this, job_id, itm {
                     itm.processing_progress = progress;
                 });
                 this.processing_progress(job_id, progress);
             });
+            let is_current = current_job.clone();
             let encoder_initialized = util::qt_queued_callback_mut(QPointer::from(self as &Self), move |this, encoder_name: String| {
+                if !is_current(this) { return; }
                 if let Some(job) = this.jobs.get(&job_id) {
                     if job.render_options.use_gpu && (encoder_name == "libx264" || encoder_name == "libx265" || encoder_name == "prores_ks") {
                         update_model!(this, job_id, itm {
@@ -927,7 +982,9 @@ impl RenderQueue {
                 this.encoder_initialized(job_id, encoder_name);
             });
 
+            let is_current = current_job.clone();
             let err = util::qt_queued_callback_mut(QPointer::from(self as &Self), move |this, (msg, mut arg): (String, String)| {
+                if !is_current(this) { return; }
                 arg.push_str("\n\n");
                 arg.push_str(&rendering::get_log());
 
@@ -939,21 +996,12 @@ impl RenderQueue {
                 this.error(job_id, QString::from(msg), QString::from(arg), QString::default());
                 this.render_progress(job_id, 1.0, 0, 0, true, 0.0, false);
 
-                if this.get_active_render_count() == 0 {
-                    core::clear_gpu_cache_on_all_workers();
-                }
-
-                if this.get_pending_count() > 0 {
-                    // Start the next one
-                    this.start();
-                } else {
-                    this.start_timestamp = 0;
-                    this.start_frame = 0;
-                }
-                this.update_status();
+                this.finish_render_attempt();
             });
 
+            let is_current = current_job.clone();
             let convert_format = util::qt_queued_callback_mut(QPointer::from(self as &Self), move |this, (format, mut supported, candidate): (String, String, String)| {
+                if !is_current(this) { return; }
                 use itertools::Itertools;
                 supported = supported
                     .split(',')
@@ -968,14 +1016,7 @@ impl RenderQueue {
                 this.convert_format(job_id, QString::from(format), QString::from(supported), QString::from(candidate));
                 this.render_progress(job_id, 1.0, 0, 0, true, 0.0, false);
 
-                if this.get_pending_count() > 0 {
-                    // Start the next one
-                    this.start();
-                } else {
-                    this.start_timestamp = 0;
-                    this.start_frame = 0;
-                }
-                this.update_status();
+                this.finish_render_attempt();
             });
             let params = stab.params.read();
             let trim_ratio = params.get_trim_ratio();
@@ -983,11 +1024,14 @@ impl RenderQueue {
             drop(params);
             let mut input_file = stab.input_file.read().clone();
             let filename = filesystem::get_filename(&input_file.url);
-            let render_options = job.render_options.clone();
+            let mut render_options = job.render_options.clone();
+            let raw_stdout = self.raw_stdout;
+            if let Some(gamma) = self.cli_gamma {
+                render_options.gamma = gamma;
+            }
 
             progress((0.0, 0, (total_frame_count as f64 * trim_ratio).round() as usize, false, false));
 
-            job.cancel_flag.store(false, SeqCst);
             let cancel_flag = job.cancel_flag.clone();
             let pause_flag = self.pause_flag.clone();
             let export_project  = self.export_project;
@@ -996,7 +1040,6 @@ impl RenderQueue {
             let default_suffix = self.default_suffix.to_string();
             let mut additional_data = job.additional_data.clone();
             let mut proc_height = self.processing_resolution;
-            let err2 = err.clone();
             if let Some(ref ss) = stab.lens.read().sync_settings {
                 if let Some(pr) = ss.get("processing_resolution").and_then(|x| x.as_u64()) {
                     proc_height = pr as i32;
@@ -1007,7 +1050,12 @@ impl RenderQueue {
             core::run_threaded(move || {
                 // Before the sync: motion data set aside has nothing to sync
                 let optical = Self::optical_correction_requested(&stab);
-                Self::do_autosync(stab.clone(), processing, &input_file, err2, proc_height);
+                if let Err(message) = Self::do_autosync(stab.clone(), processing, &input_file, cancel_flag.clone(), proc_height) {
+                    return err(("An error occurred: %1".into(), message));
+                }
+                if cancel_flag.load(SeqCst) {
+                    return err(("Rendering cancelled%1".into(), String::new()));
+                }
                 if optical {
                     if let Err(e) = Self::do_optical_correction(&stab, processing2, cancel_flag.clone(), pause_flag.clone()) {
                         return if cancel_flag.load(SeqCst) {
@@ -1088,13 +1136,11 @@ impl RenderQueue {
                         4 => stab.export_gyroflow_file(&gf_url, core::GyroflowProjectType::WithGyroData, &additional_data),
                         _ => { Err(gyroflow_core::GyroflowCoreError::Unknown) }
                     };
+                    if let Err(e) = result {
+                        return err((e.to_string(), String::new()));
+                    }
                     if export_project != 4 {
-                        if let Err(e) = result {
-                            err((e.to_string(), String::new()));
-                        } else {
-                            progress((1.0, 1, 1, true, false));
-                        }
-                        return;
+                        return progress((1.0, 1, 1, true, false));
                     }
                 }
 
@@ -1107,9 +1153,10 @@ impl RenderQueue {
                         let in_file = input_file.url.clone();
 
                         let mut frame = 0;
+                        let mut conversion_error = None;
                         let r3d_progress = |(percent, error_str, out_url): (f64, String, String)| {
                             if !error_str.is_empty() {
-                                err(("An error occurred: %1".to_string(), error_str));
+                                conversion_error = Some(error_str);
                             } else {
                                 progress((percent * 0.98, frame, total_frame_count + 1, false, true));
                                 input_file.url = out_url;
@@ -1121,10 +1168,13 @@ impl RenderQueue {
 
                         let gamma_curves = [-1, 1, 2, 3, 4, 5, 6, 14, 15, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37];
                         let color_spaces = [2, 0, 1, 14, 15, 5, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27];
-                        let gamma = gamma_curves[gyroflow_core::settings::get_u64("r3dGammaCurve", 7) as usize];
+                        let gamma = gamma_curves.get(gyroflow_core::settings::get_u64("r3dGammaCurve", 7) as usize).copied().unwrap_or(gamma_curves[7]);
                         let space = color_spaces[gyroflow_core::settings::get_u64("r3dColorSpace", 0) as usize];
                         let additional_params = gyroflow_core::settings::get_str("r3dRedlineParams", "");
                         crate::external_sdk::r3d::REDSdk::convert_r3d(&in_file, format, force_primary > 0, gamma, space, &additional_params, r3d_progress, cancel_flag.clone());
+                        if let Some(message) = conversion_error {
+                            return err(("An error occurred: %1".into(), message));
+                        }
                         if cancel_flag.load(SeqCst) {
                             std::thread::sleep(std::time::Duration::from_secs(2));
                             let _ = filesystem::remove_file(&mov_url);
@@ -1142,13 +1192,25 @@ impl RenderQueue {
                 };
                 let original_gpu_decode = stab.gpu_decoding.load(SeqCst);
                 'ranges: for range in ranges_to_render {
-                    if cancel_flag.load(SeqCst) { break; }
+                    if cancel_flag.load(SeqCst) {
+                        err(("Rendering cancelled%1".into(), String::new()));
+                        break;
+                    }
                     let mut i = 0;
                     loop {
-                        let result = rendering::render(stab.clone(), progress.clone(), &input_file, &render_options, i, range, cancel_flag.clone(), pause_flag.clone(), encoder_initialized.clone());
+                        let result = rendering::render(stab.clone(), progress.clone(), &input_file, &render_options, i, range, cancel_flag.clone(), pause_flag.clone(), encoder_initialized.clone(), raw_stdout);
                         if let Err(e) = result {
-                            if matches!(e, rendering::FFmpegError::ExportLut(_)) {
-                                // A bad LUT cannot be fixed by trying another decoder.
+                            if matches!(e, rendering::FFmpegError::Cancelled | rendering::FFmpegError::CannotOpenOutputFile(_)) {
+                                err(("An error occurred: %1".into(), e.to_string()));
+                                break 'ranges;
+                            }
+                            // A pipe cannot roll back bytes that were already read.
+                            if raw_stdout {
+                                err(("Raw stdout failed: %1".to_string(), e.to_string()));
+                                break 'ranges;
+                            }
+                            if matches!(e, rendering::FFmpegError::ExportLut(_) | rendering::FFmpegError::VideoFilter(_)) {
+                                // Color and filter errors cannot be fixed by trying another decoder.
                                 err(("An error occurred: %1".to_string(), e.to_string()));
                                 break 'ranges;
                             }
@@ -1233,11 +1295,11 @@ impl RenderQueue {
             });
             this.error(job_id, QString::from(msg), QString::from(arg), QString::default());
         });
-        let is_rendering = self.export_metadata.is_none() && self.export_stmap.is_none();
+        let check_gui_output = self.checks_video_output() && !crate::cli::will_run_in_console();
         let processing_done = util::qt_queued_callback_mut(QPointer::from(self as &Self), move |this, _: ()| {
             if let Some(job) = this.jobs.get(&job_id) {
-                if is_rendering && filesystem::exists_in_folder(&job.render_options.output_folder, &job.render_options.output_filename.replace("_%05d", "_00001")) {
-                    let msg = QString::from(format!("file_exists:{}", serde_json::json!({ "filename": job.render_options.output_filename, "folder": job.render_options.output_folder })));
+                if check_gui_output && Self::job_output_exists_on_disk(job) {
+                    let msg = Self::output_exists_message(job);
                     update_model!(this, job_id, itm {
                         itm.error_string = msg.clone();
                         itm.status = JobStatus::Error;
@@ -1368,8 +1430,11 @@ impl RenderQueue {
 
                             match result {
                                 Ok(obj) => {
+                                    if is_gf_data {
+                                        stab.input_file.write().project_file_url = queued_snapshot_project_file(&obj);
+                                    }
                                     if let Some(out) = obj.get("output") {
-                                        let out = &queued_color::restore(out, job_color.as_ref(), resolve_lut_bookmark);
+                                        let out = &queued_color::restore(out, job_color.as_ref(), resolve_queue_bookmark);
                                         if let Ok(mut render_options2) = serde_json::from_value(out.clone()) as serde_json::Result<RenderOptions> {
                                             render_options2.update_from_json(out);
                                             loaded(render_options2);
@@ -1519,7 +1584,7 @@ impl RenderQueue {
         job_id
     }
 
-    fn do_autosync<F: Fn(f64) + Send + Sync + Clone + 'static, F2: Fn((String, String)) + Send + Sync + Clone + 'static>(stab: Arc<StabilizationManager>, processing_cb: F, input_file: &gyroflow_core::InputFile, err: F2, proc_height: i32) {
+    fn do_autosync<F: Fn(f64) + Send + Sync + Clone + 'static>(stab: Arc<StabilizationManager>, processing_cb: F, input_file: &gyroflow_core::InputFile, cancel_flag: Arc<AtomicBool>, proc_height: i32) -> Result<(), String> {
         let (url, duration_ms) = {
             (stab.input_file.read().url.clone(), stab.params.read().duration_ms)
         };
@@ -1563,7 +1628,6 @@ impl RenderQueue {
                     #[cfg(any(target_os = "ios", target_os = "android"))]
                     let _prevent_system_sleep = keep_awake::inhibit_display("Gyroflow", "Autosyncing");
 
-                    let cancel_flag = Arc::new(AtomicBool::new(false));
                     sync_params.initial_offset     *= 1000.0; // s to ms
                     sync_params.time_per_syncpoint *= 1000.0; // s to ms
                     sync_params.search_size        *= 1000.0; // s to ms
@@ -1635,7 +1699,8 @@ impl RenderQueue {
 
                         match VideoProcessor::from_file(&url, gpu_decoding, 0, Some(decoder_options)) {
                             Ok(mut proc) => {
-                                let err2 = err.clone();
+                                let frame_error = Arc::new(RwLock::new(None));
+                                let callback_error = frame_error.clone();
                                 let sync2 = sync.clone();
                                 proc.on_frame(move |timestamp_us, input_frame, _output_frame, converter, _rate_control| {
                                     if abs_frame_no % every_nth_frame == 0 {
@@ -1646,7 +1711,8 @@ impl RenderQueue {
                                                 sync2.feed_frame(timestamp_us, frame_no, width, height, stride, pixels);
                                             },
                                             Err(e) => {
-                                                err2(("An error occurred: %1".to_string(), e.to_string()))
+                                                *callback_error.write() = Some(e.to_string());
+                                                return Err(e);
                                             }
                                         }
                                         frame_no += 1;
@@ -1654,18 +1720,19 @@ impl RenderQueue {
                                     abs_frame_no += 1;
                                     Ok(())
                                 });
-                                if let Err(e) = proc.start_decoder_only(sync.get_ranges(), cancel_flag) {
-                                    err(("An error occurred: %1".to_string(), e.to_string()));
-                                }
-
+                                let decode = proc.start_decoder_only(sync.get_ranges(), cancel_flag);
                                 sync.finished_feeding_frames();
+                                decode.map_err(|e| e.to_string())?;
+                                if let Some(message) = frame_error.write().take() {
+                                    return Err(message);
+                                };
                             }
                             Err(error) => {
-                                err(("An error occurred: %1".to_string(), error.to_string()));
+                                return Err(error.to_string());
                             }
                         };
                     } else {
-                        err(("An error occurred: %1".to_string(), "Invalid parameters".to_string()));
+                        return Err("Invalid autosync parameters".into());
                     }
 
                     stab.recompute_blocking();
@@ -1675,6 +1742,7 @@ impl RenderQueue {
             // --------------------------------- Autosync ---------------------------------
             // ----------------------------------------------------------------------------
         }
+        Ok(())
     }
 
     /// Whether the job's synchronization settings ask for "Analyze image optically" (`do_optical_correction`, from the
@@ -1738,6 +1806,7 @@ impl RenderQueue {
         ::log::debug!("new_output_options: {:?}", &new_output_options);
         let data = data.as_bytes();
         let data_vec = data.to_vec();
+        let check_gui_output = self.checks_video_output() && !crate::cli::will_run_in_console();
         let mut q = self.queue.borrow_mut();
         for (job_id, job) in self.jobs.iter_mut() {
             if to_job_id > 0 && *job_id != to_job_id { continue; }
@@ -1756,6 +1825,7 @@ impl RenderQueue {
                         }
                     }
                     let job_id = *job_id;
+                    let previous_output = (job.render_options.output_folder.clone(), Self::output_names(job));
                     if let Some(ref new_output_options) = new_output_options {
                         let override_ext = new_output_options.get("output_extension").and_then(|x| x.as_str());
                         job.render_options.update_from_json(new_output_options);
@@ -1765,17 +1835,21 @@ impl RenderQueue {
                         itm.output_filename = QString::from(job.render_options.output_filename.as_str());
                         itm.output_folder   = QString::from(job.render_options.output_folder.as_str());
                         itm.display_output_path = QString::from(filesystem::display_folder_filename(job.render_options.output_folder.as_str(), job.render_options.output_filename.as_str()));
-                        if filesystem::exists_in_folder(&job.render_options.output_folder, &job.render_options.output_filename.replace("_%05d", "_00001")) {
-                            let msg = QString::from(format!("file_exists:{}", serde_json::json!({ "filename": job.render_options.output_filename, "folder": job.render_options.output_folder })));
-                            itm.error_string = msg.clone();
-                            itm.status = JobStatus::Error;
-                            err((job_id, msg.to_string()));
-                        }
                     }
 
                     let mut is_preset = false;
                     if let Err(e) = job.stab.import_gyroflow_data(&data_vec, true, None, |_|(), Arc::new(AtomicBool::new(false)), &mut is_preset, false) {
                         ::log::error!("Failed to update queue stab data: {:?}", e);
+                    }
+
+                    if previous_output.0 != job.render_options.output_folder || previous_output.1 != Self::output_names(job) {
+                        job.render_options.overwrite_existing_output = false;
+                    }
+                    if check_gui_output && !job.render_options.overwrite_existing_output && Self::job_output_exists_on_disk(job) {
+                        let msg = Self::output_exists_message(job);
+                        itm.error_string = msg.clone();
+                        itm.status = JobStatus::Error;
+                        err((job_id, msg.to_string()));
                     }
 
                     Self::update_sync_settings(&job.stab, &sync_options);
@@ -1788,15 +1862,66 @@ impl RenderQueue {
         }
     }
 
-    fn file_exists_in_folder(&self, folder: QUrl, filename: QString) -> bool {
-        let folder = QString::from(folder).to_string();
-        let filename = filename.to_string();
-        for (_id, job) in self.jobs.iter() {
-            if job.render_options.output_folder == folder && job.render_options.output_filename == filename {
-                return true;
-            }
+    fn checks_video_output(&self) -> bool {
+        !self.raw_stdout && matches!(self.export_project, 0 | 4)
+            && self.export_metadata.is_none() && self.export_stmap.is_none()
+    }
+
+    fn output_exists_message(job: &Job) -> QString {
+        QString::from(format!("file_exists:{}", serde_json::json!({
+            "filename": job.render_options.output_filename,
+            "folder": job.render_options.output_folder,
+        })))
+    }
+
+    fn output_names(job: &Job) -> Vec<String> {
+        let options = &job.render_options;
+        output_names::all(&options.output_filename, options.export_trims_separately, job.stab.params.read().trim_ranges.len())
+    }
+
+    fn output_exists_on_disk(folder: &str, names: &[String]) -> bool {
+        if names.iter().any(|name| filesystem::exists_in_folder(folder, name)) {
+            return true;
         }
-        false
+        names.iter().any(|name| output_names::is_sequence(name)) &&
+            filesystem::list_folder(folder).iter().any(|(filename, _)| {
+                names.iter().any(|name| output_names::matches(name, filename))
+            })
+    }
+
+    fn overlaps_source(&self, folder: &str, names: &[String]) -> bool {
+        let outputs: Vec<_> = names.iter().map(|name| filesystem::get_file_url(folder, name, false)).collect();
+        self.jobs.values().any(|job| {
+            let input = job.stab.input_file.read();
+            let gyro_url = &job.stab.gyro.read().file_url;
+            let protected = [input.url.as_str(), input.project_file_url.as_deref().unwrap_or(""), gyro_url, &job.render_options.lut_url];
+            protected.iter().filter(|url| !url.is_empty()).any(|url| {
+                outputs.iter().any(|out| util::same_file_url(out, url)) ||
+                    (util::same_file_url(folder, &filesystem::get_folder(url)) &&
+                        names.iter().any(|name| output_names::conflict(name, &filesystem::get_filename(url))))
+            })
+        })
+    }
+
+    fn job_output_exists_on_disk(job: &Job) -> bool {
+        Self::output_exists_on_disk(&job.render_options.output_folder, &Self::output_names(job))
+    }
+
+    fn file_exists_in_folder(&self, folder: QUrl, filename: QString, separate_trims: bool, job_id: u32) -> bool {
+        let folder = util::qurl_to_encoded(folder);
+        let (separate_trims, trim_count) = if let Some(job) = self.jobs.get(&job_id) {
+            (job.render_options.export_trims_separately, job.stab.params.read().trim_ranges.len())
+        } else {
+            (separate_trims, self.stabilizer.params.read().trim_ranges.len())
+        };
+        let names = output_names::all(&filename.to_string(), separate_trims, trim_count);
+        let current_job = if job_id > 0 { job_id } else { self.editing_job_id };
+        Self::output_exists_on_disk(&folder, &names) || self.jobs.iter().any(|(id, job)| {
+            *id != current_job && job.render_options.output_folder == folder &&
+                Self::output_names(job).iter().any(|existing| names.iter().any(|name| {
+                    output_names::conflict(existing, name)
+                }))
+        })
     }
 
     fn get_default_encoder(&self, codec: String, gpu: bool) -> String {
@@ -1878,5 +2003,50 @@ impl RenderQueue {
         if sync_settings.is_object() && !sync_settings.as_object().unwrap().is_empty() {
             stab.lens.write().sync_settings = Some(sync_settings);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_backed_jobs_capture_their_own_snapshot_without_saving_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("shared.gyroflow");
+        std::fs::write(&project, "existing project must stay unchanged").unwrap();
+        let project_url = filesystem::path_to_url(project.to_str().unwrap());
+        let stab = StabilizationManager::default();
+        stab.input_file.write().project_file_url = Some(project_url.clone());
+        stab.params.write().duration_ms = 10_000.0;
+        let snapshot = |range, fov, folder: &str, filename: &str, codec: &str| {
+            let mut params = stab.params.write();
+            params.fov = fov;
+            params.trim_ranges = vec![range];
+            drop(params);
+            let options = RenderOptions {
+                output_folder: folder.into(), output_filename: filename.into(), codec: codec.into(),
+                ..Default::default()
+            };
+            let project = RenderQueue::get_gyroflow_data_internal(&stab, "{}", &options).unwrap();
+            serde_json::from_str::<serde_json::Value>(&project).unwrap()
+        };
+
+        let first = snapshot((0.1, 0.3), 0.9, "file:///first/", "a.mov", "ProRes");
+        let second = snapshot((0.4, 0.8), 1.2, "file:///second/", "b.mp4", "H.264/AVC");
+        assert_eq!(first["trim_ranges_ms"], serde_json::json!([[1000.0, 3000.0]]));
+        assert_eq!(second["trim_ranges_ms"], serde_json::json!([[4000.0, 8000.0]]));
+        for (snapshot, fov, folder, filename, codec) in [
+            (first, 0.9, "file:///first/", "a.mov", "ProRes"),
+            (second, 1.2, "file:///second/", "b.mp4", "H.264/AVC"),
+        ] {
+            assert_eq!(snapshot["stabilization"]["fov"], fov);
+            assert_eq!(snapshot["output"]["output_folder"], folder);
+            assert_eq!(snapshot["output"]["output_filename"], filename);
+            assert_eq!(snapshot["output"]["codec"], codec);
+            assert!(snapshot.get("project_file").is_none());
+            assert!(queued_snapshot_project_file(&snapshot).is_some());
+        }
+        assert_eq!(std::fs::read_to_string(project).unwrap(), "existing project must stay unchanged");
     }
 }

@@ -2,11 +2,13 @@
 
 This development fork adds a user-selected 3D `.cube` LUT to Gyroflow's normal export.
 In **Color settings**, select **Choose LUT…**, pick a LUT, then export as usual.
-**Clear** disables the LUT. Exposure runs from −2 to +2 display stops;
+**Clear** disables the LUT. **Luma gamma** runs from 0.10 to 3.00, with 1.00
+neutral. Increase it to lift midtones before the LUT, or decrease it to darken
+midtones. Exposure runs from −2 to +2 display stops;
 temperature, tint and saturation run from −100% to +100%; brightness and
 contrast run from −50% to +50%. Highlights and shadows run from −50% to +50%.
-Zero is neutral. Double-click any slider to reset it; **Reset adjustments**
-restores all eight values to zero and retains the LUT. Temperature and tint
+The other controls are neutral at zero. Double-click a slider to reset it.
+**Reset adjustments** restores all nine controls and keeps the LUT. Temperature and tint
 are relative balance controls, not Kelvin or RAW white balance. Exposure is
 display-referred after the LUT. See [processing order and tested limits](BASIC-GRADING-PLAN.md).
 Color settings has its own collapsible section above Export settings.
@@ -29,6 +31,13 @@ already has the LUT applied, so avoid applying the same conversion again.
 ## Implementation
 
 - `output.lut_url` is an optional file URL; old projects default to no LUT.
+- `output.gamma` defaults to 1 in older projects. It travels with presets and
+  render jobs and can be overridden for CLI renders with `--gamma 1.5`.
+  Preview and export use normalized, encoded RGB with Rec.709 luma weights.
+  The correction adds the same luma change to each RGB channel before the
+  LUT, preserving channel differences through the gamma stage. Legal black
+  and white are the curve endpoints. FFmpeg `eq=gamma` works on stored luma
+  codes, so its result can differ, especially with limited-range footage.
 - `output.brightness` and `output.contrast` are normalized values from −0.5 to +0.5.
   Old projects default to zero. Projects, queues, presets and Apply to all retain
   these controls. The preview comparison toggle is only a view setting.
@@ -56,16 +65,13 @@ already has the LUT applied, so avoid applying the same conversion again.
   display color management. A size-128 atlas needs a 1536×8192 GPU texture;
   large LUT performance and GPU limits on other platforms remain untested.
 - Projects, render jobs, presets, and Apply to all include the selected LUT.
-- Saved queues also retain each project job's own LUT and eight adjustments,
-  including explicit neutral values. Reopening a project with a different grade
-  therefore does not replace the colors of earlier queued jobs after a restart.
-  Apple queues attempt to retain a bookmark for each job's LUT. This snapshot
-  covers colors only; other output fields still follow the referenced project.
-  The queue's **Edit** action opens the project with that job's own colors;
-  saving the edit writes them to the project file, as any save does.
-  Each queued color snapshot travels with its own import result. This does
-  not change the existing handling of stale whole-project import completions.
-  Projects without an object `output` retain the existing import behavior.
+- Each saved job keeps a snapshot of the project's stabilization, trims and
+  export settings, including neutral color choices and custom video filters.
+  Queue **Edit** opens that job's snapshot. Adding or updating a job leaves
+  the source project file alone. The normal project Save action remains
+  available when there is a source project. Apple queues use security-scoped
+  bookmarks for the referenced video, motion data, LUT and output folder.
+  Earlier queues that only stored project references can still be opened.
 - Apple project export attempts to save a security-scoped bookmark for the LUT,
   using the existing bookmark mechanism. Sandboxed persistence remains untested.
 - The renderer reads the selected file at render start and uses a private
@@ -182,3 +188,34 @@ reference and packed atlas for a supplied RGB24 image.
 with these PNG fixtures. Use a Qt 6 `qml` runner, then compare its captured
 RGB pixels (accounting for the display device-pixel ratio) with the reference.
 No user footage or proprietary LUT is included.
+
+## Custom FFmpeg video filters
+
+In **Export settings → Advanced → Custom encoder options**, enter
+`-vf eq=gamma=1.5` to run a custom FFmpeg filter during export. Use one
+comma-separated chain if you need several filters. Wrap the whole chain in
+double quotes when it contains spaces and use FFmpeg's own escaping inside it.
+For example, with a local LUT in the current working directory:
+
+```text
+-vf "eq=gamma=1.5,lut3d=file='My LUT, Rec.709.cube':interp=tetrahedral"
+```
+
+Use an absolute LUT path when working in the GUI. On Windows, use forward
+slashes and escape the drive-letter colon in the filter expression, for example
+`file='C\:/LUTs/My LUT.cube'`. Custom filters run after stabilization and before
+GyroGrade's color settings, with one final encode. They affect the rendered
+video only. If you apply a LUT in the filter chain, clear the Color settings
+LUT if you want only one LUT applied. FFmpeg's `eq` filter operates at
+8-bit precision internally. Use the native Gamma control to grade high
+bit-depth footage without that conversion.
+
+The supported filters are `colorbalance`, `colorchannelmixer`, `colorlevels`,
+`eq`, `exposure`, `gblur`, `hflip`, `hue`, `lut`, `lut3d`, `lutrgb`,
+`lutyuv`, `negate`, `unsharp`, `vflip` and `vibrance`, subject to availability
+in the FFmpeg build. Chains must preserve frame dimensions, format, count and
+timing. `lut3d` accepts regular local `.cube` files. FFmpeg sources, filters
+that change timing, graph labels and multi-stream graphs produce an export error.
+
+For a synthetic full-app comparison against FFmpeg, run
+`python3 tests/export-lut/check_custom_filters.py /path/to/gyroflow`.

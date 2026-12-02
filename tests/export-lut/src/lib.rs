@@ -3,6 +3,8 @@
 pub mod basic_grade;
 #[path = "../../../src/rendering/queued_color.rs"]
 pub mod queued_color;
+#[path = "../../../src/rendering/queued_project.rs"]
+pub mod queued_project;
 #[cfg(test)]
 mod queue_restore_color;
 #[cfg(feature = "ocio-runtime")]
@@ -12,6 +14,10 @@ pub mod ocio_runtime;
 pub mod cube_lut;
 #[path = "../../../src/rendering/export_lut.rs"]
 pub mod export_lut;
+#[path = "../../../src/rendering/video_filter.rs"]
+pub mod video_filter;
+#[path = "../../../src/rendering/output_names.rs"]
+pub mod output_names;
 #[path = "../../../src/rendering/ffmpeg_encoder_color.rs"]
 pub mod ffmpeg_encoder_color;
 #[path = "../../../src/rendering/tone_curve.rs"]
@@ -62,6 +68,21 @@ mod tests {
             }
         }
         frame
+    }
+
+    #[test]
+    fn gamma_one_preserves_out_of_range_rgb_and_rejects_invalid_values() {
+        let mut frame = floats(Pixel::GBRPF32LE, 8, 4);
+        frame.data_mut(0)[..4].copy_from_slice(&(-0.125_f32).to_le_bytes());
+        frame.data_mut(1)[..4].copy_from_slice(&(1.125_f32).to_le_bytes());
+        let mut gamma = ExportLut::with_gamma(None, 0.0, 0.0, 0.0, 0.0, Default::default(), 1.0).unwrap();
+        let output = gamma.apply(&frame).unwrap();
+        for plane in 0..3 {
+            assert_eq!(output.data(plane)[..4], frame.data(plane)[..4]);
+        }
+        for invalid in [0.0, 3.01, f64::NAN, f64::INFINITY] {
+            assert!(ExportLut::with_gamma(None, 0.0, 0.0, 0.0, 0.0, Default::default(), invalid).is_err());
+        }
     }
 
     #[test]

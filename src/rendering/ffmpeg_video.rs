@@ -58,6 +58,8 @@ pub struct VideoTranscoder<'a> {
 
     pub encoder_converter: Option<software::scaling::Context>,
     pub export_lut: Option<super::export_lut::ExportLut>,
+    pub video_filter: Option<super::video_filter::VideoFilter>,
+    pub(super) raw_cadence: Option<crate::cli_raw::RawFrameCadence>,
 
     pub decode_only: bool,
     pub gpu_decoding: bool,
@@ -193,14 +195,21 @@ impl<'a> VideoTranscoder<'a> {
         let mut frame = frame::Video::empty();
         let mut sw_frame = &mut self.buffers.sw_frame;
 
-        while decoder.receive_frame(&mut frame).is_ok() {
+        while super::ffmpeg_processor::received(decoder.receive_frame(&mut frame))? {
             let time_base = self.encoder_params.time_base.unwrap();
 
-            if let Some(mut ts) = frame.timestamp() {
+            let timestamp = frame.timestamp();
+            if timestamp.is_none() && self.raw_cadence.is_some() {
+                return Err(FFmpegError::RawOutputTiming("Raw stdout requires timestamps on every source frame".into()));
+            }
+            if let Some(mut ts) = timestamp {
                 let timestamp_us = ts;
                 let timestamp_ms = timestamp_us as f64 / 1000.0;
 
                 if start_ms.is_none() || timestamp_ms >= start_ms.unwrap() {
+                    if let Some(cadence) = self.raw_cadence.as_mut() {
+                        cadence.observe(timestamp_us).map_err(FFmpegError::RawOutputTiming)?;
+                    }
                     if frame_ts.first.is_none() {
                         frame_ts.first = Some(timestamp_us);
                     }
@@ -355,6 +364,14 @@ impl<'a> VideoTranscoder<'a> {
                             }
                         }
 
+                        // Custom filters run on stabilized frames before the app’s grading controls.
+                        let mut filtered_frame;
+                        if let Some(filter) = self.video_filter.as_mut() {
+                            final_frame.set_pts(Some(rate_control.out_timestamp_us));
+                            filtered_frame = filter.apply(final_frame).map_err(FFmpegError::VideoFilter)?;
+                            final_frame = &mut filtered_frame;
+                        }
+
                         // Apply the chosen LUT after stabilization and before the single encode.
                         let mut lut_frame;
                         if let Some(lut) = self.export_lut.as_mut() {
@@ -439,20 +456,9 @@ impl<'a> VideoTranscoder<'a> {
                             }
                             ts += rate_control.repeat_interval;
 
-                            // Copy of receive_and_process_encoded_packets
-                            let ost_time_base = ost_time_bases[self.output_index.unwrap_or_default()];
-                            let octx = octx.as_mut().unwrap();
-                            let time_base = self.encoder_params.time_base.unwrap();//self.decoder.as_ref().ok_or(FFmpegError::DecoderNotFound)?.time_base();
-                            let mut encoded = Packet::empty();
-                            while encoder.receive_packet(&mut encoded).is_ok() {
-                                encoded.set_stream(self.output_index.unwrap_or_default());
-                                encoded.rescale_ts(time_base, ost_time_base);
-                                if octx.format().name().contains("image") {
-                                    encoded.write(octx)?;
-                                } else {
-                                    encoded.write_interleaved(octx)?;
-                                }
-                            }
+                            let output_index = self.output_index.unwrap_or_default();
+                            Self::drain_packets(encoder, octx.as_mut().unwrap(), output_index,
+                                time_base, ost_time_bases[output_index])?;
                         }
                     }
                     if let Some(last_ts) = frame_ts.last_video {
@@ -477,17 +483,25 @@ impl<'a> VideoTranscoder<'a> {
     }
 
     pub fn receive_and_process_encoded_packets(&mut self, octx: &mut format::context::Output, ost_time_base: Rational) -> Result<(), FFmpegError> {
-        if !self.decode_only {
-            let time_base = self.encoder_params.time_base.unwrap();//self.decoder.as_ref().ok_or(FFmpegError::DecoderNotFound)?.time_base();
-            let mut encoded = Packet::empty();
-            while self.encoder.as_mut().ok_or(FFmpegError::EncoderNotFound)?.receive_packet(&mut encoded).is_ok() {
-                encoded.set_stream(self.output_index.unwrap_or_default());
-                encoded.rescale_ts(time_base, ost_time_base);
-                if octx.format().name().contains("image") {
-                    encoded.write(octx)?;
-                } else {
-                    encoded.write_interleaved(octx)?;
-                }
+        if self.decode_only {
+            return Ok(());
+        }
+        let encoder = self.encoder.as_mut().ok_or(FFmpegError::EncoderNotFound)?;
+        Self::drain_packets(encoder, octx, self.output_index.unwrap_or_default(),
+            self.encoder_params.time_base.unwrap(), ost_time_base)
+    }
+
+    fn drain_packets(encoder: &mut encoder::video::Video, octx: &mut format::context::Output,
+        output_index: usize, time_base: Rational, ost_time_base: Rational) -> Result<(), FFmpegError>
+    {
+        let mut packet = Packet::empty();
+        while super::ffmpeg_processor::received(encoder.receive_packet(&mut packet))? {
+            packet.set_stream(output_index);
+            packet.rescale_ts(time_base, ost_time_base);
+            if octx.format().name().contains("image") {
+                packet.write(octx)?;
+            } else {
+                packet.write_interleaved(octx)?;
             }
         }
         Ok(())

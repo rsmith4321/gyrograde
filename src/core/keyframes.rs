@@ -147,6 +147,11 @@ impl KeyframeManager {
     }
     pub fn set_timestamp(&mut self, typ: &KeyframeType, id: u32, timestamp_us: i64) {
         if let Some(x) = self.keyframes.get_mut(typ) {
+            // Drag events also report the frames the cursor crosses. Keep both
+            // keyframes at a collision so the same ID can move again afterward.
+            if x.contains_key(&timestamp_us) {
+                return;
+            }
             let mut copy = None;
             for (ts, kf) in x.iter() {
                 if kf.id == id {
@@ -375,4 +380,32 @@ fn interpolate_smooth(prev: Option<(f64, f64)>, p1: (f64, &Keyframe), p2: (f64, 
     (       t3 - 2.0 * t2 + t  ) * h * m1 +
     (-2.0 * t3 + 3.0 * t2      ) * p2.1.value +
     (       t3 -       t2      ) * h * m2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dragging_across_an_existing_keyframe_preserves_both_ids() {
+        let mut manager = KeyframeManager::new();
+        let kind = KeyframeType::Fov;
+        manager.set(&kind, 1_000_000, 1.0);
+        manager.set(&kind, 2_000_000, 1.5);
+        manager.set_easing(&kind, 2_000_000, Easing::EaseOut);
+        let moving = manager.id(&kind, 1_000_000).unwrap();
+        let existing = manager.id(&kind, 2_000_000).unwrap();
+
+        manager.set_timestamp(&kind, moving, 1_966_667);
+        manager.set_timestamp(&kind, moving, 2_000_000);
+        assert_eq!(manager.id(&kind, 1_966_667), Some(moving));
+        assert_eq!(manager.id(&kind, 2_000_000), Some(existing));
+
+        manager.set_timestamp(&kind, moving, 2_033_333);
+        assert_eq!(manager.id(&kind, 2_033_333), Some(moving));
+        assert_eq!(manager.id(&kind, 2_000_000), Some(existing));
+        assert_eq!(manager.easing(&kind, 2_000_000), Some(Easing::EaseOut));
+        assert_eq!(manager.value_at_video_timestamp(&kind, 2_000.0), Some(1.5));
+        assert_eq!(manager.get_keyframes(&kind).unwrap().len(), 2);
+    }
 }

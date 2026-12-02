@@ -14,6 +14,7 @@ TestCase {
     property color styleTextColor: "white"
     property color styleBackground2: "#222222"
     property color styleButtonColor: "#333333"
+    property color styleSliderAccentColor: "#65b7ed"
     property color styleSliderBackground: "#555555"
     property color styleSliderHandle: "#999999"
     property color stylePopupBorder: "#555555"

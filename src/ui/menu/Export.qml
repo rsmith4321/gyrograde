@@ -113,6 +113,7 @@ MenuItem {
     property alias exportTrimsSeparately: exportTrimsSeparately;
     property string outCodecOptions: "";
     property string lutUrl: "";
+    property real gamma: 1;
     property real brightness: 0;
     property real contrast: 0;
     property real shadows: 0;
@@ -230,11 +231,11 @@ MenuItem {
     property real originalWidth: outWidth;
     property real originalHeight: outHeight;
 
-    property bool canExport: !resolutionWarning.visible && !resolutionWarning2.visible && !lutPreviewError && !tonePreviewError && !gradePreviewError && !ocioPreviewError && !ocioPreviewBusy;
+    // The encoder validates its own CPU processor. A failed GPU preview or a
+    // shader still compiling must not prevent rendering a valid LUT.
+    property bool canExport: !resolutionWarning.visible && !resolutionWarning2.visible && !lutPreviewError;
 
     function getExportOptions(): var {
-        let encoderOpts = encoderOptions.text.replace("-qscale:v", "-qscale")
-                                             .replace("-q:v", "-qscale");
         return {
             codec:          root.outCodec,
             codec_options:  root.outCodecOptions,
@@ -247,6 +248,7 @@ MenuItem {
             audio:          root.outAudio,
             pixel_format:   "",
             lut_url:        root.lutUrl,
+            gamma:          root.gamma,
             brightness:     root.brightness / 100,
             contrast:       root.contrast / 100,
             shadows:        root.shadows / 100,
@@ -257,7 +259,7 @@ MenuItem {
             tint:           root.tint / 100,
 
             // Advanced
-            encoder_options:       encoderOpts,
+            encoder_options:       encoderOptions.text,
             metadata:              { comment: metadataComment.text },
             keyframe_distance:     keyframeDistance.value,
             preserve_other_tracks: preserveOtherTracks.checked,
@@ -326,6 +328,7 @@ MenuItem {
     }
     function loadGyroflow(obj: var): void {
         const output = obj.output || { };
+        if (obj.videofile) root.gamma = 1;
         if (output && Object.keys(output).length > 0) {
             if (output.output_path) {
                 // Backwards compatibility
@@ -363,6 +366,7 @@ MenuItem {
             if (output.hasOwnProperty("audio"))   root.outAudio = output.audio;
 
             if (output.hasOwnProperty("lut_url") || obj.videofile) root.lutUrl = output.lut_url || "";
+            if (output.hasOwnProperty("gamma")) root.gamma = Number.isFinite(output.gamma) && output.gamma >= 0.1 && output.gamma <= 3 ? output.gamma : 1;
             if (output.hasOwnProperty("brightness") || obj.videofile) root.brightness = (output.brightness || 0) * 100;
             if (output.hasOwnProperty("contrast") || obj.videofile) root.contrast = (output.contrast || 0) * 100;
             if (output.hasOwnProperty("shadows") || obj.videofile) root.shadows = (output.shadows || 0) * 100;
@@ -650,8 +654,9 @@ MenuItem {
             TextField {
                 id: encoderOptions;
                 width: parent.width;
+                tooltip: qsTr("Use -vf for an export-only video filter chain, for example -vf eq=gamma=1.5.");
                 validator: RegularExpressionValidator {
-                    regularExpression: /(-([^\s"]+)\s+("[^"]+"|[^\s"]+)\s*?)*/
+                    regularExpression: /\s*(-[^\s"]+\s+("(?:[^"\\]|\\.)*"|[^\s"]+)\s*)*/
                 }
                 onEditingFinished: {
                     if (!preventSave)

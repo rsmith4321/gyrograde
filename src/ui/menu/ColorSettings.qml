@@ -101,6 +101,7 @@ MenuItem {
 
     function syncSliders(): void {
         syncing = true;
+        gammaSlider.value = exportOptions.gamma;
         brightnessSlider.value = exportOptions.brightness;
         contrastSlider.value = exportOptions.contrast;
         shadowsSlider.value = exportOptions.shadows;
@@ -124,6 +125,7 @@ MenuItem {
             // Wait for LUT validation before recording a successful selection.
             Qt.callLater(root.rememberLut);
         }
+        function onGammaChanged(): void { root.syncSliders(); }
         function onBrightnessChanged(): void { root.syncSliders(); }
         function onContrastChanged(): void { root.syncSliders(); }
         function onShadowsChanged(): void { root.syncSliders(); }
@@ -302,6 +304,16 @@ MenuItem {
     }
 
     Label {
+        text: qsTr("Luma gamma");
+        SliderWithField {
+            id: gammaSlider;
+            onValueChanged: if (!root.syncing) root.exportOptions.gamma = value;
+            doubleClickResetEnabled: true;
+            width: parent.width;
+            from: 0.1; to: 3; field.from: 0.1; field.to: 3; defaultValue: 1; precision: 2;
+        }
+    }
+    Label {
         text: qsTr("Exposure");
         SliderWithField {
             id: exposureSlider;
@@ -411,10 +423,10 @@ MenuItem {
         }
         Button {
             text: qsTr("Reset adjustments");
-            enabled: root.exportOptions.brightness !== 0 || root.exportOptions.contrast !== 0
+            enabled: root.exportOptions.gamma !== 1 || root.exportOptions.brightness !== 0 || root.exportOptions.contrast !== 0
                 || root.exportOptions.shadows !== 0 || root.exportOptions.highlights !== 0
                 || root.exportOptions.exposure !== 0 || root.exportOptions.saturation !== 0 || root.exportOptions.warmth !== 0 || root.exportOptions.tint !== 0;
-            onClicked: { root.exportOptions.brightness = 0; root.exportOptions.contrast = 0; root.exportOptions.shadows = 0; root.exportOptions.highlights = 0; root.exportOptions.exposure = 0; root.exportOptions.saturation = 0; root.exportOptions.warmth = 0; root.exportOptions.tint = 0; }
+            onClicked: { root.exportOptions.gamma = 1; root.exportOptions.brightness = 0; root.exportOptions.contrast = 0; root.exportOptions.shadows = 0; root.exportOptions.highlights = 0; root.exportOptions.exposure = 0; root.exportOptions.saturation = 0; root.exportOptions.warmth = 0; root.exportOptions.tint = 0; }
         }
     }
     BasicText {
@@ -422,7 +434,7 @@ MenuItem {
         wrapMode: Text.WordWrap;
         font.pixelSize: 11 * dpiScale;
         opacity: 0.7;
-        text: qsTr("Choose a viewing LUT for log footage. Adjustments follow the LUT and are included in export. Exposure adjusts display light; temperature and tint provide relative color balance. Originals stay untouched; saved projects keep your settings editable. Double-click a slider to reset it.");
+        text: qsTr("Choose a viewing LUT for log footage. Luma gamma comes before the LUT. The other adjustments follow it. All adjustments are included in export. Exposure adjusts display light; temperature and tint provide relative color balance. Originals stay untouched; saved projects keep your settings editable. Double-click a slider to reset it.");
     }
 
 }

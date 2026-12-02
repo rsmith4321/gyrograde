@@ -17,6 +17,7 @@ pub mod external_sdk;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub mod nle_plugins;
 mod cli;
+mod cli_raw;
 mod resources;
 #[cfg(not(compiled_qml))]
 mod resources_qml;
@@ -49,17 +50,22 @@ cpp! {{
 
 fn entry() {
     let ui_live_reload = false;
+    let raw_io = cli::uses_raw_io();
+    if let Err(e) = cli::isolate_raw_stdout() {
+        eprintln!("Could not reserve raw stdout: {e}");
+        std::process::exit(1);
+    }
 
     #[cfg(target_os = "windows")]
     unsafe {
         use windows::Win32::System::Console::*;
-        if AttachConsole(ATTACH_PARENT_PROCESS).is_err() && cli::will_run_in_console() {
+        if !raw_io && AttachConsole(ATTACH_PARENT_PROCESS).is_err() && cli::will_run_in_console() {
             let _ = AllocConsole();
         }
     }
 
     let _ = util::install_crash_handler();
-    util::init_logging();
+    util::init_logging(raw_io);
     util::update_rlimit();
     util::set_android_context();
     // `log_panics` calls `std::thread::current()` from its hook. That is not
@@ -78,7 +84,10 @@ fn entry() {
 
     let mut open_file = String::new();
     let mut open_preset = String::new();
-    if cli::run(&mut open_file, &mut open_preset) {
+    if let Some(status) = cli::run(&mut open_file, &mut open_preset) {
+        if status != std::process::ExitCode::SUCCESS {
+            std::process::exit(1);
+        }
         return;
     }
 

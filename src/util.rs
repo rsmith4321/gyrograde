@@ -167,6 +167,15 @@ pub fn qurl_to_encoded(url: QUrl) -> String {
         return QString(url.toEncoded());
     }).to_string()
 }
+pub fn same_file_url(first: &str, second: &str) -> bool {
+    if first.is_empty() || second.is_empty() { return false; }
+    if first == second { return true; }
+    if !first.starts_with("file:") || !second.starts_with("file:") { return false; }
+    same_file::is_same_file(
+        gyroflow_core::filesystem::url_to_path(first),
+        gyroflow_core::filesystem::url_to_path(second),
+    ).unwrap_or(false)
+}
 pub fn catch_qt_file_open<F: FnMut(QUrl)>(cb: F) {
     let func: Box<dyn FnMut(QUrl)> = Box::new(cb);
     let cb_ptr = Box::into_raw(func);
@@ -234,7 +243,7 @@ pub fn set_android_context() {
     }
 }
 
-pub fn init_logging() {
+pub fn init_logging(_stderr_only: bool) {
     use simplelog::*;
 
     let log_config = [ "mp4parse", "wgpu", "naga", "akaze", "ureq", "rustls", "mdk" ]
@@ -255,14 +264,15 @@ pub fn init_logging() {
 
     #[cfg(not(target_os = "android"))]
     {
+        let terminal_mode = if _stderr_only { TerminalMode::Stderr } else { TerminalMode::Mixed };
         let exe_loc = gyroflow_core::settings::data_dir().join("gyroflow.log");
         if let Ok(file_log) = std::fs::File::create(exe_loc) {
             let _ = CombinedLogger::init(vec![
-                TermLogger::new(LevelFilter::Debug, log_config, TerminalMode::Mixed, ColorChoice::Auto),
+                TermLogger::new(LevelFilter::Debug, log_config, terminal_mode, ColorChoice::Auto),
                 WriteLogger::new(LevelFilter::Debug, file_log_config, file_log)
             ]);
         } else {
-            let _ = TermLogger::init(LevelFilter::Debug, log_config, TerminalMode::Mixed, ColorChoice::Auto);
+            let _ = TermLogger::init(LevelFilter::Debug, log_config, terminal_mode, ColorChoice::Auto);
         }
     }
 
@@ -319,7 +329,7 @@ pub fn install_crash_handler() -> std::io::Result<()> {
                     }
                 };
 
-                println!("Crashdump written to {}", path.display());
+                eprintln!("Crashdump written to {}", path.display());
             }
 
             breakpad_sys::attach_exception_handler(

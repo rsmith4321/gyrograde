@@ -60,6 +60,7 @@ Modal {
         },
         "Color settings|output": {
             "LUT": ["lut_url"],
+            "Luma gamma": ["gamma"],
             "Exposure": ["exposure"],
             "Color balance": ["warmth", "tint"],
             "Saturation": ["saturation"],

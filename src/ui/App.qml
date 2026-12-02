@@ -285,7 +285,7 @@ Rectangle {
                         isDown: isMobileLayout;
                         property bool tempIsAddToQueue: false;
                         property bool isAddToQueue: false;
-                        property bool allowFile: false;
+                        property string approvedOutput: "";
                         property bool allowLens: false;
                         property bool allowSync: false;
                         onIsAddToQueueChanged: updateModel();
@@ -331,6 +331,12 @@ Rectangle {
                         }
                         Component.onCompleted: updateModel();
 
+                        function outputTarget(): string {
+                            const separate = exportSettings.item.exportTrimsSeparately.checked;
+                            return JSON.stringify([outputFile.folderUrl.toString(), outputFile.filename,
+                                separate, separate ? videoArea.timeline.trimRanges.length : 0]);
+                        }
+
                         function render(): void {
                             const fname = vidInfo.item.filename.toLowerCase();
                             if (fname.endsWith('.braw') || ((fname.endsWith('.r3d') || fname.endsWith('.nev')) && !controller.find_redline()) || fname.endsWith('.dng')) {
@@ -354,23 +360,31 @@ Rectangle {
                                 ]);
                                 return;
                             }
-                            const exists = filesystem.exists_in_folder(outputFile.folderUrl, outputFile.filename.replace("_%05d", "_00001"));
-                            if ((exists || render_queue.file_exists_in_folder(outputFile.folderUrl, outputFile.filename)) && !allowFile) {
+                            const separateTrims = exportSettings.item.exportTrimsSeparately.checked;
+                            const selectedOutput = outputTarget();
+                            if (approvedOutput !== selectedOutput && render_queue.file_exists_in_folder(outputFile.folderUrl, outputFile.filename, separateTrims, 0)) {
                                 function overwrite() {
-                                    allowFile = true;
+                                    approvedOutput = selectedOutput;
                                     renderBtn.render();
                                 }
                                 function rename() {
-                                    outputFile.setFilename(window.renameOutput(outputFile.filename, outputFile.folderUrl));
+                                    const newName = window.renameOutput(outputFile.filename, outputFile.folderUrl, separateTrims, 0);
+                                    if (!newName) {
+                                        messageBox(Modal.Error, qsTr("Could not find an unused output filename."), [{ text: qsTr("Ok") }]);
+                                        return false;
+                                    }
+                                    outputFile.setFilename(newName);
                                     renderBtn.render();
+                                    return true;
                                 }
 
                                 if ((renderBtn.isAddToQueue || renderBtn.tempIsAddToQueue) && render_queue.overwrite_mode === 1) {
                                     overwrite();
                                     showNotification(Modal.Info, qsTr("Added to queue") + ", " + qsTr("file %1 will be overwritten").arg(outputFile.filename))
                                 } else if ((renderBtn.isAddToQueue || renderBtn.tempIsAddToQueue) && render_queue.overwrite_mode === 2) {
-                                    rename();
-                                    showNotification(Modal.Info, qsTr("Added to queue") + ", " + qsTr("file will be rendered to %1").arg(outputFile.filename))
+                                    if (rename()) {
+                                        showNotification(Modal.Info, qsTr("Added to queue") + ", " + qsTr("file will be rendered to %1").arg(outputFile.filename));
+                                    }
                                 } else {
                                     messageBox(Modal.Question, qsTr("Output file already exists, do you want to overwrite it?"), [
                                         { text: qsTr("Yes"), clicked: overwrite },
@@ -416,7 +430,8 @@ Rectangle {
                                     ], undefined, Text.AutoText, "keep-in-foreground");
                                 }
 
-                                const job_id = render_queue.add(window.getAdditionalProjectDataJson(), controller.image_to_b64(result.image));
+                                const overwriteApproved = approvedOutput === outputTarget();
+                                const job_id = render_queue.add(window.getAdditionalProjectDataJson(), controller.image_to_b64(result.image), overwriteApproved);
                                 if (renderBtn.isAddToQueue || renderBtn.tempIsAddToQueue || render_queue.get_active_render_count() >= render_queue.parallel_renders) {
                                     // Add to queue
                                     renderBtn.addQueueDelayed = true;
@@ -438,7 +453,7 @@ Rectangle {
                             }, Qt.size(50 * dpiScale * videoArea.vid.parent.ratio, 50 * dpiScale));
                         }
                         btn.onClicked: {
-                            allowFile = false;
+                            approvedOutput = "";
                             allowLens = false;
                             allowSync = false;
                             window.videoArea.vid.pause();
@@ -664,12 +679,9 @@ Rectangle {
         function onRequest_recompute(): void {
             Qt.callLater(controller.recompute_threaded);
         }
-        function openUpdatePage(): void {
-            Qt.openUrlExternally("https://github.com/rsmith4321/gyrograde/releases");
-        }
         function onUpdates_available(version: string, changelog: string): void {
             const heading = "<p align=\"center\">" + qsTr("There's a newer version available: %1.").arg("<b>" + version + "</b>") + "</p>\n\n";
-            const el = messageBox(Modal.Info, heading + changelog, [ { text: qsTr("Download"),accent: true, clicked: () => openUpdatePage() },{ text: qsTr("Close") }], undefined, Text.MarkdownText);
+            const el = messageBox(Modal.Info, heading + changelog, [ { text: qsTr("Download"),accent: true, clicked: () => Qt.openUrlExternally("https://github.com/rsmith4321/gyrograde/releases/tag/" + encodeURIComponent(version)) },{ text: qsTr("Close") }], undefined, Text.MarkdownText);
             el.t.horizontalAlignment = Text.AlignLeft;
         }
         function onRequest_location(url: string, type: string): void {
@@ -780,16 +792,13 @@ Rectangle {
         return text.trim();
     }
 
-    function renameOutput(filename: string, folderUrl: url): string {
-        let newName = filename;
+    function renameOutput(filename: string, folderUrl: url, separateTrims: bool, jobId: int): string {
         for (let i = 1; i < 1000; ++i) {
-            newName = filename.replace(/(_\d+)?((?:_%05d)?\.[a-z0-9]+)$/i, "_" + i + "$2");
-
-            if (!filesystem.exists_in_folder(folderUrl, newName.replace("_%05d", "_00001")) && !render_queue.file_exists_in_folder(folderUrl, newName))
-                break;
+            const newName = filename.replace(/(_\d+)?((?:_%05d)?\.[a-z0-9]+|$)$/i, "_" + i + "$2");
+            if (!render_queue.file_exists_in_folder(folderUrl, newName, separateTrims, jobId))
+                return newName;
         }
-
-        return newName;
+        return "";
     }
 
     function reportProgress(progress: real, type: string): void {

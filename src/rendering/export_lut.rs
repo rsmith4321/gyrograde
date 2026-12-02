@@ -2,7 +2,6 @@
 
 //! Export LUT and neutral-by-default brightness/contrast, after stabilization.
 use ffmpeg_next::{Error, ffi, filter, format::Pixel, frame::Video};
-#[cfg(not(feature = "ocio-runtime"))]
 use rayon::prelude::*;
 #[cfg(not(feature = "ocio-runtime"))]
 use std::ffi::CString;
@@ -24,7 +23,10 @@ pub struct ExportLut {
     grade: super::basic_grade::BasicGrade,
     #[cfg(feature = "ocio-runtime")]
     ocio: super::ocio_runtime::OcioProcessor,
+    gamma: f32,
     graph: Option<filter::Graph>,
+    #[cfg(not(feature = "ocio-runtime"))]
+    after_gamma_graph: Option<filter::Graph>,
     output_graph: Option<filter::Graph>,
     input: Option<(Pixel, u32, u32, i32, i32, i32, i32)>,
 }
@@ -75,6 +77,21 @@ impl ExportLut {
         highlights: f64,
         settings: super::basic_grade::BasicGradeSettings,
     ) -> Result<Self, String> {
+        Self::with_gamma(bytes, brightness, contrast, shadows, highlights, settings, 1.0)
+    }
+
+    pub fn with_gamma(
+        bytes: Option<&[u8]>,
+        brightness: f64,
+        contrast: f64,
+        shadows: f64,
+        highlights: f64,
+        settings: super::basic_grade::BasicGradeSettings,
+        gamma: f64,
+    ) -> Result<Self, String> {
+        if !(0.1..=3.0).contains(&gamma) {
+            return Err("Luma gamma must be between 0.1 and 3.0.".into());
+        }
         #[cfg(not(feature = "ocio-runtime"))]
         let grade = super::basic_grade::BasicGrade::new(settings)?;
         #[cfg(not(feature = "ocio-runtime"))]
@@ -116,7 +133,10 @@ impl ExportLut {
             grade,
             #[cfg(feature = "ocio-runtime")]
             ocio,
+            gamma: gamma as f32,
             graph: None,
+            #[cfg(not(feature = "ocio-runtime"))]
+            after_gamma_graph: None,
             output_graph: None,
             input: None,
         })
@@ -126,7 +146,8 @@ impl ExportLut {
         &self,
         frame: &Video,
         output_pixel: Pixel,
-        apply_lut: bool,
+        #[cfg_attr(feature = "ocio-runtime", allow(unused_variables))] apply_lut: bool,
+        restore_yuv: bool,
     ) -> Result<filter::Graph, String> {
         let mut graph = filter::Graph::new();
         let pixel: ffi::AVPixelFormat = frame.format().into();
@@ -206,7 +227,7 @@ impl ExportLut {
         if output_descriptor.is_null() {
             return Err("Unsupported color output pixel format".into());
         }
-        if !apply_lut
+        if restore_yuv
             && unsafe { (*output_descriptor).flags & ffi::AV_PIX_FMT_FLAG_RGB as u64 == 0 }
         {
             // Separate RGB graphs cannot negotiate the original YUV matrix/range
@@ -290,8 +311,9 @@ impl ExportLut {
             || self.contrast != 0.0
             || self.tone.is_some()
             || self.grade.is_active();
+        let needs_gamma = self.gamma != 1.0;
         if self.input != Some(signature) {
-            let output_pixel = if needs_adjustment {
+            let output_pixel = if needs_adjustment || needs_gamma {
                 let descriptor = unsafe { ffi::av_pix_fmt_desc_get(frame.format().into()) };
                 if descriptor.is_null() {
                     return Err("Unsupported color input pixel format".into());
@@ -304,20 +326,39 @@ impl ExportLut {
             } else {
                 frame.format()
             };
-            self.graph = Some(self.build_graph(frame, output_pixel, true)?);
+            self.graph = Some(self.build_graph(frame, output_pixel, !needs_gamma, false)?);
             self.output_graph = None;
+            #[cfg(not(feature = "ocio-runtime"))]
+            { self.after_gamma_graph = None; }
             self.input = Some(signature);
         }
         let graph = self.graph.as_mut().ok_or("LUT filter is unavailable")?;
         let mut output = Self::run_graph(graph, frame)?;
+        if needs_gamma {
+            let exponent = self.gamma.recip();
+            Self::edit_rgb(&mut output, |rgb| {
+                let luma = rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
+                let delta = luma.clamp(0.0, 1.0).powf(exponent) - luma;
+                rgb.map(|channel| channel + delta)
+            })?;
+            #[cfg(not(feature = "ocio-runtime"))]
+            if self._file.is_some() {
+                if self.after_gamma_graph.is_none() {
+                    self.after_gamma_graph = Some(self.build_graph(&output, output.format(), true, false)?);
+                }
+                output = Self::run_graph(self.after_gamma_graph.as_mut().ok_or("Gamma LUT filter is unavailable")?, &output)?;
+            }
+        }
         if needs_adjustment {
             self.adjust_rgb(&mut output)?;
+        }
+        if needs_adjustment || needs_gamma {
             // Carry the original conversion matrix/range across the native
             // RGB stage, just as the previous single filter graph did.
             output.set_color_space(frame.color_space());
             output.set_color_range(frame.color_range());
             if self.output_graph.is_none() {
-                self.output_graph = Some(self.build_graph(&output, frame.format(), false)?);
+                self.output_graph = Some(self.build_graph(&output, frame.format(), false, true)?);
             }
             output = Self::run_graph(
                 self.output_graph
@@ -369,48 +410,49 @@ impl ExportLut {
             });
         }
         if self.grade.saturation != 1.0 {
-            self.saturate_rgb(frame)?;
+            Self::edit_rgb(frame, |rgb| self.grade.saturate(rgb))?;
         }
         Ok(())
     }
 
-    #[cfg(not(feature = "ocio-runtime"))]
-    fn saturate_rgb(&self, frame: &mut Video) -> Result<(), String> {
+    fn edit_rgb(frame: &mut Video, edit: impl Fn([f32; 3]) -> [f32; 3] + Sync) -> Result<(), String> {
+        // A passthrough filter can share the input planes with stabilization.
+        unsafe { check(ffi::av_frame_make_writable(frame.as_mut_ptr()))?; }
+        if !matches!(frame.format(), Pixel::GBRPF32LE | Pixel::GBRAPF32LE) {
+            return Err("Color adjustments require planar float RGB".into());
+        }
         let width = frame.width() as usize;
         let height = frame.height() as usize;
-        let strides = [frame.stride(0), frame.stride(1), frame.stride(2)];
-        let lengths = [
-            frame.data(0).len(),
-            frame.data(1).len(),
-            frame.data(2).len(),
-        ];
-        let pointers = [
-            frame.data_mut(0).as_mut_ptr(),
-            frame.data_mut(1).as_mut_ptr(),
-            frame.data_mut(2).as_mut_ptr(),
-        ];
-        let mut regions = Vec::new();
+        let raw = unsafe { &*frame.as_ptr() };
+        let mut strides = [0; 3];
+        let mut lengths = [0; 3];
+        let mut regions = [(0, 0); 3];
+        let row_bytes = width.checked_mul(4).ok_or("RGB width overflow")?;
+        let pointers = [raw.data[0], raw.data[1], raw.data[2]];
         for p in 0..3 {
-            if strides[p] < width.checked_mul(4).ok_or("RGB width overflow")?
-                || strides[p] % 4 != 0
-                || lengths[p]
-                    < strides[p]
-                        .checked_mul(height)
-                        .ok_or("RGB height overflow")?
-            {
-                return Err("Invalid saturation RGB plane dimensions".into());
-            }
+            let stride = usize::try_from(raw.linesize[p]).map_err(|_| "Negative float RGB stride")?;
             let begin = pointers[p] as usize;
-            let end = begin.checked_add(lengths[p]).ok_or("RGB plane overflow")?;
-            regions.push((begin, end));
+            if width == 0 || height == 0 || stride < row_bytes || stride % 4 != 0 || begin == 0 {
+                return Err("Invalid float RGB plane dimensions".into());
+            }
+            let length = stride.checked_mul(height).ok_or("RGB height overflow")?;
+            let end = begin.checked_add(length).ok_or("RGB plane overflow")?;
+            let owner = unsafe { ffi::av_frame_get_plane_buffer(frame.as_ptr().cast_mut(), p as i32).as_ref() }
+                .ok_or("Float RGB plane has no buffer owner")?;
+            let start = owner.data as usize;
+            if begin < start || end > start.checked_add(owner.size).ok_or("RGB buffer overflow")? {
+                return Err("Float RGB plane exceeds its buffer".into());
+            }
+            strides[p] = stride;
+            lengths[p] = length;
+            regions[p] = (begin, end);
         }
         regions.sort_unstable();
         if regions.windows(2).any(|r| r[0].1 > r[1].0) {
-            return Err("Saturation RGB planes overlap".into());
+            return Err("Float RGB planes overlap".into());
         }
-        // av_frame_make_writable ran before this stage. Each pointer/length is
-        // from a live FFmpeg-owned plane; verified nonoverlap permits three
-        // simultaneous mutable slices. Row zipping excludes padding/alpha.
+        // Verified disjoint regions within writable FFmpeg buffers permit
+        // simultaneous mutable slices. Row zipping excludes padding and alpha.
         let [g, b, r] = unsafe {
             pointers
                 .into_iter()
@@ -431,9 +473,7 @@ impl ExportLut {
             .for_each(|((g, b), r)| {
                 for x in 0..width {
                     let rgb = [r[x], g[x], b[x]].map(|v| f32::from_bits(u32::from_le(v.to_bits())));
-                    let [rr, gg, bb] = self
-                        .grade
-                        .saturate(rgb)
+                    let [rr, gg, bb] = edit(rgb)
                         .map(|v| f32::from_bits(v.to_bits().to_le()));
                     r[x] = rr;
                     g[x] = gg;

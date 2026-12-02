@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Export colour of a queued job whose settings live in a project file.
+//! Read color options saved by queues that referenced a project file.
 //!
-//! A saved render queue refers to such a job by its project file, and that
-//! file is saved again whenever the project is queued or saved with another
-//! grade. The queue therefore also keeps the job's own LUT and eight controls
-//! and lays them over the project's `output` when it is restored. Nothing
-//! else in `output` is touched.
+//! Legacy queue entries store their color options separately from the project.
+//! New entries embed a full project snapshot.
 
-use serde_json::{Map, Value};
+#[cfg(test)]
+use serde_json::Map;
+use serde_json::Value;
 
-pub const FIELDS: [&str; 9] = ["lut_url", "brightness", "contrast", "shadows", "highlights", "exposure", "saturation", "warmth", "tint"];
+pub const FIELDS: [&str; 10] = ["lut_url", "brightness", "contrast", "shadows", "highlights", "exposure", "saturation", "warmth", "tint", "gamma"];
 
 /// The colour fields of a job's serialized `RenderOptions`. Neutral values
-/// ("" and 0) are kept, so they also win over the project on restore.
+/// (including neutral gamma 1) are kept, so they also win over the project on restore.
 /// `create_bookmark` is asked only for a non-empty LUT URL (macOS keeps a
 /// security-scoped bookmark next to it, as project files do).
+#[cfg(test)]
 pub fn snapshot(output: &Value, create_bookmark: impl Fn(&str) -> Option<String>) -> Option<Value> {
     let output = output.as_object()?;
     let mut color = Map::new();
@@ -28,6 +28,9 @@ pub fn snapshot(output: &Value, create_bookmark: impl Fn(&str) -> Option<String>
         if let Some(v) = output.get(*key).filter(|x| x.as_f64().is_some()) {
             color.insert((*key).into(), v.clone());
         }
+    }
+    if let Some(options) = output.get("encoder_options").and_then(Value::as_str) {
+        color.insert("encoder_options".into(), options.into());
     }
     (!color.is_empty()).then_some(Value::Object(color))
 }
@@ -53,6 +56,9 @@ pub fn restore(project_output: &Value, color: Option<&Value>, resolve_bookmark: 
         if let Some(v) = color.get(*key).filter(|x| x.as_f64().is_some()) {
             out.insert((*key).into(), v.clone());
         }
+    }
+    if let Some(options) = color.get("encoder_options").and_then(Value::as_str) {
+        out.insert("encoder_options".into(), options.into());
     }
     output
 }

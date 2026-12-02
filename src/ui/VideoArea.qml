@@ -35,6 +35,8 @@ Item {
     property var pendingGyroflowData: null;
     property int pendingQueueJobId: 0;
     property url loadedFileUrl;
+    property url playbackSourceUrl;
+    property url motionSourceUrl;
 
     property int fullScreen: 0;
     property string detectedCamera: "";
@@ -65,18 +67,15 @@ Item {
             urls = controller.get_urls_from_gyroflow_file(obj.project_file);
             project_version = controller.get_version_from_gyroflow_file(obj.project_file);
         } else {
-            urls = [
-                obj.videofile,
-                obj.gyro_source?.filepath || ""
-            ];
+            urls = controller.get_urls_from_gyroflow_data(JSON.stringify(obj));
         }
         if ((!urls || !urls[0]) && !vidInfo.filename) {
             messageBox(Modal.Error, qsTr("Preset can be applied only after loading a video."), [ { text: qsTr("Ok") } ]);
             return;
         }
 
-        const isCorrectVideoLoaded = urls[0] && vidInfo.filename == filesystem.get_filename(urls[0]);
-        const isCorrectGyroLoaded  = urls[1] && window.motionData.filename == filesystem.get_filename(urls[1]);
+        const isCorrectVideoLoaded = urls[0] && filesystem.same_file(playbackSourceUrl, urls[0]);
+        const isCorrectGyroLoaded  = urls[1] && filesystem.same_file(motionSourceUrl, urls[1]);
         console.log("Video path:", urls[0], "(" + (isCorrectVideoLoaded? "loaded" : "not loaded") + ")", "Gyro path:", urls[1], "(" + (isCorrectGyroLoaded? "loaded" : "not loaded") + ")");
 
         if (urls[0] && !isCorrectVideoLoaded) {
@@ -107,6 +106,8 @@ Item {
             controller.import_queued_project(obj.project_file, JSON.stringify(obj.queued_color));
         } else if (obj.project_file) {
             controller.import_gyroflow_file(obj.project_file);
+        } else if (+queueJobId > 0) {
+            controller.import_queued_snapshot(JSON.stringify(obj));
         } else {
             controller.import_gyroflow_data(JSON.stringify(obj));
         }
@@ -224,6 +225,7 @@ Item {
             }
         }
         function onTelemetry_loaded(is_main_video: bool, filename: string, camera: string, additional_data: var): void {
+            root.motionSourceUrl = additional_data.source_url || "";
             console.log("Telemetry additional data:", JSON.stringify(additional_data));
             if (is_main_video) {
                 root.detectedCamera = camera;
@@ -435,6 +437,8 @@ Item {
         //vid.url = url;
         vid.errorShown = false;
         render_queue.editing_job_id = 0;
+        playbackSourceUrl = url;
+        motionSourceUrl = "";
         controller.load_video(url, vid);
         if (!isCalibrator) {
             const suffix = window.advanced.defaultSuffix.text;
@@ -650,13 +654,13 @@ Item {
 
                     layer.enabled: loaded && window.exportSettings && window.exportSettings.previewColors
                         && !window.exportSettings.lutPreviewError && !window.exportSettings.tonePreviewError && !window.exportSettings.gradePreviewError && !window.exportSettings.ocioPreviewError
-                        && (!window.exportSettings.ocioRuntimeEnabled || !!window.exportSettings.ocioPreviewShader)
-                        && (window.exportSettings.ocioRuntimeEnabled ? window.exportSettings.ocioPreviewActive
+                        && (window.exportSettings.gamma !== 1 || (window.exportSettings.ocioRuntimeEnabled ? window.exportSettings.ocioPreviewActive
                             : window.exportSettings.lutPreviewSize >= 2 || window.exportSettings.brightness !== 0 || window.exportSettings.contrast !== 0
-                                || !!window.exportSettings.tonePreviewSource || window.exportSettings.gradePreviewParameters.active);
+                                || !!window.exportSettings.tonePreviewSource || window.exportSettings.gradePreviewParameters.active));
                     layer.effect: ShaderEffect {
                         property var source;
                         property var ocioLutTexture: window.exportSettings ? window.exportSettings.ocioPreviewTexture : null;
+                        property real lumaGamma: window.exportSettings ? window.exportSettings.gamma : 1;
                         property real brightness: window.exportSettings ? window.exportSettings.brightness / 100 : 0;
                         property real contrast: window.exportSettings ? window.exportSettings.contrast / 100 : 0;
                         property real gradeRed: window.exportSettings ? window.exportSettings.gradePreviewParameters.gains[0] : 1;
@@ -668,7 +672,7 @@ Item {
                             visible: false; smooth: false; mipmap: false; cache: false;
                             source: window.exportSettings ? window.exportSettings.tonePreviewSource : "";
                         }
-                        property real lutSize: window.exportSettings ? window.exportSettings.lutPreviewSize : 0;
+                        property real lutSize: window.exportSettings && !window.exportSettings.ocioRuntimeEnabled ? window.exportSettings.lutPreviewSize : 0;
                         property var lutTexture: Image {
                             visible: false;
                             source: window.exportSettings ? window.exportSettings.lutPreviewSource : "";
@@ -676,7 +680,7 @@ Item {
                             mipmap: false;
                             cache: false;
                         }
-                        fragmentShader: window.exportSettings && window.exportSettings.ocioRuntimeEnabled
+                        fragmentShader: window.exportSettings && window.exportSettings.ocioPreviewShader
                             ? window.exportSettings.ocioPreviewShader : "qrc:/src/qt_gpu/compiled/color_preview.frag.qsb";
                         onStatusChanged: {
                             if (status === ShaderEffect.Error && window.exportSettings && window.exportSettings.ocioRuntimeEnabled) {

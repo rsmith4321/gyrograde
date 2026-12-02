@@ -227,7 +227,7 @@ pub fn find_working_encoder(encoders: &[(&'static str, bool)], device: Option<&s
                     let type_ = if !x.0.contains("videotoolbox") {
                         let config = ffi::avcodec_get_hw_config(enc.as_ptr(), i);
                         if config.is_null() {
-                            println!("config is null {}", x.0);
+                            log::debug!("Codec has no hardware configuration: {}", x.0);
                             break;
                         }
                         let type_ = (*config).device_type;

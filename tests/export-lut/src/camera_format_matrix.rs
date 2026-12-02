@@ -964,3 +964,34 @@ mod cube_parser {
         }
     }
 }
+
+#[test]
+fn luma_gamma_on_tagged_ten_bit_preserves_chroma_and_precedes_the_lut() {
+    let gamma = 1.6_f64;
+    for range in [Range::MPEG, Range::JPEG] {
+        let full = range == Range::JPEG;
+        for [y, pb, pr] in [[0.0, 0.0, 0.0], [0.35, 0.03, 0.06], [1.0, 0.0, 0.0]] {
+            let pixel = Pixel::YUVA444P10LE;
+            let codes = encode(10, full, y, pb, pr).map(|code| code.round() as u16);
+            let frame = uniform(pixel, Space::BT709, range, codes, 716);
+            let mut gamma_only = ExportLut::with_gamma(None, 0.0, 0.0, 0.0, 0.0, Default::default(), gamma).unwrap();
+            let output = gamma_only.apply(&frame).unwrap();
+            let result = component_ranges(&output);
+            let expected = encode(10, full, y.powf(1.0 / gamma), pb, pr);
+            for (channel, component) in ["Y", "Cb", "Cr"].into_iter().enumerate() {
+                assert_close("10-bit gamma", component, result[channel], expected[channel], tolerance(10));
+            }
+            assert_eq!(result[3], (716, 716));
+            assert_eq!(output.color_space(), Space::BT709);
+            assert_eq!(output.color_range(), range);
+
+            let cube = gray_from_red_cube();
+            let mut with_lut = ExportLut::with_gamma(Some(&cube), 0.0, 0.0, 0.0, 0.0, Default::default(), gamma).unwrap();
+            let red = y.powf(1.0 / gamma) + 2.0 * (1.0 - 0.2126) * pr;
+            let expected = encode(10, full, OFFSET + GAIN * red.clamp(0.0, 1.0), 0.0, 0.0);
+            let result = component_ranges(&with_lut.apply(&frame).unwrap());
+            assert_close("gamma must precede the LUT", "Y", result[0], expected[0], tolerance(10));
+            assert_eq!(result[3], (716, 716));
+        }
+    }
+}

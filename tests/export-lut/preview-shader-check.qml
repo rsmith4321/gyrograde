@@ -16,6 +16,7 @@ Window {
         property real gradeGreen: 1;
         property real gradeBlue: 1;
         property real gradeSaturation: 1;
+        property real lumaGamma: 1;
         property real toneEnabled: 0;
         property var toneTexture: Image { source: "tone.png"; visible: false; smooth: false; }
         fragmentShader: "../../src/qt_gpu/compiled/color_preview.frag.qsb";

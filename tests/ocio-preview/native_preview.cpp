@@ -8,6 +8,7 @@
 #include <QTextStream>
 #include <array>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <numeric>
@@ -98,6 +99,17 @@ struct NativeFixture {
 ShaderEffect {
     property var source
     property var ocioLutTexture
+    property real lumaGamma: 1
+    property real brightness: 0
+    property real contrast: 0
+    property real lutSize: 0
+    property real toneEnabled: 0
+    property real gradeRed: 1
+    property real gradeGreen: 1
+    property real gradeBlue: 1
+    property real gradeSaturation: 1
+    property var lutTexture: source
+    property var toneTexture: source
     property string ocioPreviewError: ""
     property string ocioPreviewTextureToken: ""
     blending: false
@@ -293,6 +305,31 @@ int main(int argc, char ** argv) {
         run("identity_lut", identity, neutral); run("invert_lut", invert, neutral);
         run("invert_lut_grade", invert, grade); run("nonlinear_lut", nonlinear, neutral);
         run("nonlinear_lut_grade", nonlinear, grade);
+        constexpr float gamma = 1.6f;
+        auto gammaInput = input;
+        for (size_t i = 0; i < input.size(); i += 4) {
+            const float y = input[i] * .2126f + input[i + 1] * .7152f + input[i + 2] * .0722f;
+            const float delta = std::pow(std::clamp(y, 0.f, 1.f), 1.f / gamma) - y;
+            for (size_t c = 0; c < 3; ++c) gammaInput[i + c] += delta;
+        }
+        fixture.effect->setProperty("lumaGamma", gamma);
+        for (const auto & path : {QString(), nonlinear}) {
+            Processor processor(grade, path);
+            const auto resources = processor.prepare(wrapper);
+            fixture.bind(resources["source"].toString(), resources["texture_token"].toString());
+            const QString name = path.isEmpty() ? "gamma_before_grade" : "gamma_before_lut_and_grade";
+            const double error = compare(fixture.render(), processor.expected(gammaInput), name.toStdString());
+            results.append(QJsonObject{{"case", name}, {"max_abs_error", error}});
+        }
+        // Gamma by itself uses the static comparison shader without allocating
+        // OCIO resources. Match the display framebuffer's bounded channels.
+        const auto legacyShader = QUrl::fromLocalFile(QString::fromLocal8Bit(argv[1]) + "/src/qt_gpu/compiled/color_preview.frag.qsb");
+        fixture.effect->setProperty("fragmentShader", legacyShader);
+        auto gammaOnly = gammaInput;
+        for (auto & sample : gammaOnly) sample = std::clamp(sample, 0.f, 1.f);
+        const double gammaOnlyError = compare(fixture.render(), gammaOnly, "static_gamma_only");
+        results.append(QJsonObject{{"case", "static_gamma_only"}, {"max_abs_error", gammaOnlyError}});
+        fixture.effect->setProperty("lumaGamma", 1.0f);
         if (argc >= 3 && argv[2][0]) { run("o4_lut", QString::fromLocal8Bit(argv[2]), neutral); run("o4_lut_grade", QString::fromLocal8Bit(argv[2]), grade); }
         // Distinct official processors exercise swaps and the production public
         // cache purge. Read back every result, including the first after purge.
