@@ -214,8 +214,8 @@ jobs:
           }
           $env:GYROGRADE_DATA_DIR = "$env:RUNNER_TEMP/gg-profile"
           $env:PATH = "$env:SystemRoot/System32;$env:SystemRoot"
-          $version = & $exe --version
-          if ($version -notmatch '^GyroGrade v\d+\.\d+\.\d+') { throw "Unexpected app version: $version" }
+          $version = & $exe --version | Out-String
+          if ($version -notmatch '(?m)^GyroGrade v\d+\.\d+\.\d+') { throw "Unexpected app version: $version" }
           Write-Output $version
           $help = & $exe --help | Out-String
           if ($help -notmatch '--gamma' -or $help -notmatch '--raw-stdout') { throw 'Feature flags missing from the staged CLI.' }
