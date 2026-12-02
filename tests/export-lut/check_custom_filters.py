@@ -59,7 +59,10 @@ def main():
             raise RuntimeError('The video filter chain changed the decoded audio or audio timestamps')
 
         stdout, stderr = export('unsupported.mp4', '-vf fps=10', success=False)
-        if 'Unsupported export video filter' not in stdout + stderr or (folder / 'unsupported.mp4').exists():
+        # A slim FFmpeg without fps rejects its positional argument while parsing.
+        diagnostics = stdout + stderr
+        expected_errors = ('Unsupported export video filter', 'Could not parse the video filter chain')
+        if not any(message in diagnostics for message in expected_errors) or (folder / 'unsupported.mp4').exists():
             raise RuntimeError('An unsupported filter did not fail before publishing the export')
         print('24 decoded video frames and timestamps matched FFmpeg. Audio was unchanged, and an unsupported filter failed.')
 

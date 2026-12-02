@@ -184,7 +184,7 @@ impl VideoFilter {
                 description.as_ptr(),
                 0,
                 &mut segment.0,
-            ))?;
+            )).map_err(|error| format!("Could not parse the video filter chain. Check the filter names and arguments in Custom encoder options. {error}"))?;
             let parsed = &*segment.0;
             if parsed.nb_chains != 1 || !parsed.scale_sws_opts.is_null() {
                 return Err("Use a single comma-separated video filter chain".into());
