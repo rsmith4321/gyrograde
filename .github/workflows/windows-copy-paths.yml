@@ -1,0 +1,47 @@
+name: Check Windows OpenColorIO runtime staging
+on:
+  push:
+    branches: [codex/windows-ocio-staging-smoke]
+permissions:
+  contents: read
+jobs:
+  copy-runtime:
+    runs-on: windows-2025-vs2026
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Copy the runtime using actual deploy recipe
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $line = @(Select-String -LiteralPath '_scripts/windows.just' -Pattern '^.*::Copy\(.*OCIO_ROOT.*OpenColorIO_2_4.dll')
+          if ($line.Count -ne 1) { throw 'Expected one OCIO runtime copy in the deploy recipe.' }
+          $copy = [ScriptBlock]::Create($line[0].Line.Trim())
+          $root = Join-Path $env:RUNNER_TEMP 'runtime with [brackets] and spaces'
+          $prefix = Join-Path $root 'exact sdk'
+          $bin = Join-Path $prefix 'bin'
+          $TargetDir = Join-Path $root 'staged runtime'
+          [IO.Directory]::CreateDirectory($bin) | Out-Null
+          [IO.Directory]::CreateDirectory($TargetDir) | Out-Null
+          $name = 'OpenColorIO_2_4.dll'
+          $src = Join-Path $bin $name
+          $result = Join-Path $TargetDir $name
+          $paths = @($prefix, $prefix.Replace('\', '/'), ($root + '/exact sdk'))
+          $n = 0
+          foreach ($path in $paths) {
+            $env:OCIO_ROOT = $path
+            $n++
+            [IO.File]::WriteAllBytes($src, [byte[]](2,255,0,10,$n))
+            & $copy
+            if (![IO.File]::Exists($result)) { throw 'Staged runtime is absent.' }
+            if ((Get-FileHash -LiteralPath $src).Hash -ne (Get-FileHash -LiteralPath $result).Hash) {
+              throw 'Staged DLL differs from selected source.'
+            }
+          }
+          [IO.File]::Delete($src)
+          if ([IO.File]::Exists($src)) { throw 'Test could not remove source.' }
+          $failed = $false
+          try { & $copy } catch { $failed = $true }
+          if (!$failed) { throw 'A missing runtime was accepted.' }
+          Write-Output 'Verified forward, backward and mixed slashes, spaces, literal brackets, replacement bytes, and missing DLL failure.'
