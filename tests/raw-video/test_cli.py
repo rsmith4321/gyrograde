@@ -91,6 +91,25 @@ class RawVideoCli(unittest.TestCase):
         self.assertEqual(actual.returncode, 0, actual.stderr.decode(errors="replace"))
         self.assertEqual(actual.stdout, expected.stdout)
 
+    def test_threaded_raw_encoder_keeps_each_rendered_frame(self):
+        # Uniform moving test colors expose stale rows even if just one plane from
+        # the next frame is written while the encoder still reads the previous one.
+        colors = [(256, 384, 640), (768, 640, 384)] * (FRAMES // 2)
+        pixels = WIDTH * HEIGHT
+        samples = b"".join(value.to_bytes(2, "little") * pixels for color in colors for value in color)
+        result = self.invoke(self.lens, "--gyro-file", self.gyro, "--raw-stdin", SPEC,
+                             "--raw-stdout", SPEC, *OUTPUT, *SYNC, samples=samples)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        self.assertEqual(len(result.stdout), len(samples))
+        for frame, color in enumerate(colors):
+            for plane, expected in enumerate(color):
+                start = frame * FRAME_BYTES + plane * pixels * 2
+                for row in range(HEIGHT // 4, 3 * HEIGHT // 4, 4):
+                    for column in range(WIDTH // 4, 3 * WIDTH // 4, 8):
+                        offset = start + 2 * (row * WIDTH + column)
+                        sample = int.from_bytes(result.stdout[offset:offset + 2], "little")
+                        self.assertLessEqual(abs(sample - expected), 2, (frame, plane, row, column, sample))
+
     def test_raw_stdin_can_render_to_a_normal_file_in_the_working_directory(self):
         output = self.path / "from-stdin.mp4"
         options = json.dumps({

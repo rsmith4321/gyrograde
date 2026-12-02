@@ -6,7 +6,7 @@ use ffmpeg_next::{ ffi, codec, decoder, encoder, format, frame, picture, softwar
 use super::ffmpeg_processor::Status;
 use super::ffmpeg_processor::FFmpegError;
 use super::ffmpeg_processor::FrameTimestamps;
-use super::ffmpeg_video_converter::Converter;
+use super::ffmpeg_video_converter::{Converter, make_frame_writable};
 
 pub struct FrameBuffers {
     pub sw_frame: frame::Video,
@@ -227,6 +227,9 @@ impl<'a> VideoTranscoder<'a> {
                             hw_formats = Some(unsafe { super::ffmpeg_hw::get_transfer_formats_from_gpu(frame.as_mut_ptr()) });
                             // log::debug!("Hardware transfer formats from GPU: {:?}", hw_formats);
                             // retrieve data from GPU to CPU
+                            if unsafe { !(*sw_frame.as_ptr()).buf[0].is_null() } {
+                                make_frame_writable(sw_frame)?;
+                            }
                             ffmpeg!(ffi::av_hwframe_transfer_data(sw_frame.as_mut_ptr(), frame.as_mut_ptr(), 0); FromHWTransferError);
                             ffmpeg!(ffi::av_frame_copy_props(sw_frame.as_mut_ptr(), frame.as_mut_ptr()); FromHWTransferError);
                             &mut sw_frame
@@ -267,6 +270,9 @@ impl<'a> VideoTranscoder<'a> {
                     // Process frame
                     if self.decode_only || self.processing_order == ProcessingOrder::PreConversion {
                         if let Some(ref mut cb) = self.on_frame_callback {
+                            if let Some(out_frame) = self.buffers.output_frame_pre.as_mut() {
+                                make_frame_writable(out_frame)?;
+                            }
                             cb(timestamp_us, input_frame, self.buffers.output_frame_pre.as_mut(), &mut self.converter, &mut rate_control)?;
                         }
                     }
@@ -346,6 +352,7 @@ impl<'a> VideoTranscoder<'a> {
                             if self.export_lut.is_some() {
                                 super::ffmpeg_encoder_color::configure(conv, final_frame, buff, true)?;
                             }
+                            make_frame_writable(buff)?;
                             conv.run(final_frame, buff)?;
                             final_frame = buff;
                         }
@@ -358,9 +365,10 @@ impl<'a> VideoTranscoder<'a> {
                                     self.buffers.output_frame_post = Some(out_frame);
                                 }
 
-                                cb(timestamp_us, final_frame, self.buffers.output_frame_post.as_mut(), &mut self.converter, &mut rate_control)?;
-
-                                final_frame = self.buffers.output_frame_post.as_mut().unwrap();
+                                let out_frame = self.buffers.output_frame_post.as_mut().unwrap();
+                                make_frame_writable(out_frame)?;
+                                cb(timestamp_us, final_frame, Some(out_frame), &mut self.converter, &mut rate_control)?;
+                                final_frame = out_frame;
                             }
                         }
 
