@@ -1,0 +1,88 @@
+name: Validate Windows desktop render with bounded diagnostics
+on:
+  push:
+    branches: [codex/windows-runtime-check]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  exercise:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: gyrograde-windows-x64-candidate
+          run-id: 46895864816
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/built
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: ffmpeg-slim-win64
+          run-id: 38057762428
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/slim-ffmpeg
+      - name: Set up the exact application and reviewed runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $rt = $env:RUNNER_TEMP
+          $prior = Join-Path $rt 'prior.zip'
+          Invoke-WebRequest 'https://github.com/rsmith4321/gyrograde/releases/download/plus-v1.0.2/GyroGrade-1.0.2-r2-windows-x64.zip' -OutFile $prior
+          if ((Get-FileHash $prior).Hash -ne 'b44e365029c00797669bdf0a7f9ff948608d8ae483eabfdd225a75a982f08a17') { throw 'Prior ZIP digest mismatch' }
+          7z x -y "-o$rt/old" $prior | Out-Null
+          $runtime = Join-Path $rt 'old/GyroGrade'
+          Remove-Item -Recurse -Force -LiteralPath (Join-Path $runtime 'ui')
+          $candidate = @(Get-ChildItem "$rt/built" -Recurse -Filter Gyroflow.exe)
+          if ($candidate.Count -ne 1) { throw 'Missing expected candidate' }
+          Copy-Item -LiteralPath $candidate[0].FullName -Destination "$runtime/Gyroflow.exe" -Force
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -version '[18.0,19.0)' -property installationPath
+          $redist = Get-ChildItem "$vs/VC/Redist/MSVC" -Directory | Where-Object { $_.Name -match '^14\.52\.\d+$' } | Sort-Object Name -Descending | Select-Object -First 1
+          if (!$redist) { throw 'No matching MSVC redist' }
+          Copy-Item "$($redist.FullName)/x64/Microsoft.VC145.CRT/*.dll" -Destination $runtime -Force
+          $ffzip = @(Get-ChildItem "$rt/slim-ffmpeg" -Recurse -Filter '*.zip')
+          if ($ffzip.Count -ne 1 -or (Get-FileHash $ffzip[0]).Hash -ne '0926f6aca7b98307394f363973c0418cdb98ab61893f3f6a8de0e1be627a5de6') { throw 'FFmpeg mismatch' }
+          7z x -y "-o$rt/ff" $ffzip[0].FullName | Out-Null
+          $ff = Get-ChildItem "$rt/ff" -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          $ff.DirectoryName >> $env:GITHUB_PATH
+          "GYROGRADE_BIN=$runtime/Gyroflow.exe" >> $env:GITHUB_ENV
+      - name: Compare equivalent raw and container inputs
+        shell: python
+        run: |
+          import hashlib, importlib.util, json, os, pathlib, shutil, subprocess
+          spec = importlib.util.spec_from_file_location('fixtures', 'tests/raw-video/test_cli.py')
+          f = importlib.util.module_from_spec(spec); spec.loader.exec_module(f)
+          t = f.RawVideoCli(); t.setUp()
+          t.env.update(NO_OPENCL='1',NO_WGPU='1')
+          motion = (t.lens, '--gyro-file', t.gyro)
+          y4m = t.path / 'source.y4m'
+          with y4m.open('wb') as out:
+              out.write(f'YUV4MPEG2 W{f.WIDTH} H{f.HEIGHT} F60000:1001 Ip A1:1 C444p10 XCOLORRANGE=LIMITED\n'.encode())
+              for i in range(f.FRAMES):
+                  out.write(b'FRAME\n' + t.samples[i*f.FRAME_BYTES:(i+1)*f.FRAME_BYTES])
+          for item in [t.source,y4m]:
+              print(item.name,subprocess.check_output(['ffprobe','-v','error','-select_streams','v:0','-show_entries','stream=codec_name,pix_fmt,color_space,color_range,color_transfer,color_primaries,chroma_location,sample_aspect_ratio,avg_frame_rate,time_base','-of','json',str(item)],text=True))
+          dst=pathlib.Path(os.environ['RUNNER_TEMP'])/'comparison'; dst.mkdir()
+          (dst/'input.yuv').write_bytes(t.samples)
+          for label, args, payload in [
+              ('mov', [t.source,*motion], None), ('spool-file',[y4m,*motion],None),
+              ('stdin',[*motion,'--raw-stdin',f.SPEC],t.samples), ('mov2',[t.source,*motion],None),
+              ('stdin2',[*motion,'--raw-stdin',f.SPEC],t.samples),
+              ('mov-nolens',[t.source],None), ('spool-nolens',[y4m],None),
+          ]:
+              r=t.invoke(*args, '--raw-stdout',f.SPEC,*f.OUTPUT,*f.SYNC,samples=payload)
+              data=r.stdout
+              (dst/(label+'.yuv')).write_bytes(data)
+              (dst/(label+'.log')).write_bytes(r.stderr)
+              print(label,r.returncode,len(data),hashlib.sha256(data).hexdigest(),list(data[:16]))
+          shutil.copy2(t.source,dst/'container.mov'); shutil.copy2(y4m,dst/'exact.y4m')
+          t.doCleanups()
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-raw-input-comparison
+          path: ${{ runner.temp }}/comparison/
+          retention-days: 4
